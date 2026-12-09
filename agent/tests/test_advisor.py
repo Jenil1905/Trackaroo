@@ -1,6 +1,8 @@
 import json
 import os
 import sqlite3
+
+import pytest
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
@@ -8,8 +10,8 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from agent.api import app
-from agent.advisor_store import AdvisorStore
-from agent.models import validate_thread, validate_ticket
+from agent.advisor_store import AdvisorStore, ThreadConflict
+from agent.models import fingerprint, validate_thread, validate_ticket
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -53,7 +55,7 @@ def test_archive_names_evidence_booking_and_chronology(monkeypatch):
         assert detail["messages"] == thread["messages"]
 
 
-def test_process_upserts_and_workflow_survives_restart(offline_dealership):
+def test_process_replays_and_workflow_survives_restart(offline_dealership):
     thread,_ = captured("D001")
     with TestClient(app) as c:
         assert c.post("/process", json=thread).status_code == 200
@@ -72,22 +74,21 @@ def test_process_upserts_and_workflow_survives_restart(offline_dealership):
         assert c.get("/api/advisor/summary").json()["completed"] == 1
 
 
-def test_changed_booking_invalidates_review_and_older_thread_cannot_overwrite(tmp_path):
-    store = AdvisorStore(tmp_path/"store.sqlite3")
+def test_older_or_newer_payload_cannot_replace_reviewed_record(tmp_path):
+    store = AdvisorStore(tmp_path / "store.sqlite3")
     store.initialize()
-    thread,ticket = captured("D001")
-    store.save(thread,ticket,None)
+    thread, ticket = captured("D001")
+    digest = fingerprint(thread)
+    store.claim(thread["thread_id"], digest)
+    store.complete(thread, digest, ticket, None, "complete")
     row, = store.rows()
-    assert store.update(row["id"],row["version"],None)["booking_reviewed"] is True
-    changed = deepcopy(ticket)
-    changed["requested_slot"]["window"] = "evening"
-    store.save(thread,changed,None)
-    assert not store.rows()[0]["booking_reviewed"]
-    old = deepcopy(thread)
-    for m in old["messages"]:
-        m["ts"] = "2020-01-01T08:00:00Z"
-    store.save(old,ticket,None)
-    assert store.rows()[0]["requested_slot"] == changed["requested_slot"]
+    reviewed = store.update(row["id"], row["version"], None)
+    for year in ("2020", "2030"):
+        changed = deepcopy(thread)
+        changed["messages"][-1]["ts"] = year + "-01-01T08:00:00Z"
+        with pytest.raises(ThreadConflict):
+            store.claim(changed["thread_id"], fingerprint(changed))
+        assert store.detail(row["id"]) == reviewed
 
 
 def test_workspace_lifecycle_and_persisted_counts(monkeypatch):
@@ -149,27 +150,22 @@ def test_workspace_lifecycle_and_persisted_counts(monkeypatch):
         assert client.get(endpoint, params={**params, "q": row["subject"]}).json()["detail"]["id"] == row_id
 
 
-def test_review_tracks_booking_facts_only(tmp_path):
+def test_final_result_cannot_be_replaced_even_with_same_fingerprint(tmp_path):
     store = AdvisorStore(tmp_path / "advisor.sqlite3")
     store.initialize()
     thread, ticket = captured("D001")
-    store.save(thread, ticket, None)
+    digest = fingerprint(thread)
+    store.claim(thread["thread_id"], digest)
+    store.complete(thread, digest, ticket, None, "partial")
     row, = store.rows()
-    row = store.update(row["id"], row["version"], None)
-    change = deepcopy(ticket)
-    change["booking"] = dict(reversed(change["booking"].items()))
-    change["urgency"] = "high"
-    store.save(thread, change, None)
-    assert store.rows()[0]["booking_reviewed"]
-    for path, value in [(("booking", "slot_id"), None), (("booking", "status"), "awaiting_customer"),
-                        (("requested_slot", "window"), "evening"), (("vehicle","reg_number"), None),
-                        (("booking", "ticket_id"), None), (("requested_slot", "date"), "2027-01-15")]:
-        row, = store.rows()
-        store.update(row["id"], row["version"], None)
-        assert change[path[0]][path[1]] != value
-        change[path[0]][path[1]] = value
-        store.save(thread, change, None)
-        assert store.rows()[0]["booking_reviewed"] is False
+    saved = store.update(row["id"], row["version"], None)
+    changed = deepcopy(ticket)
+    changed["booking"]["ticket_id"] = "different"
+    with pytest.raises(RuntimeError, match="Missing processing claim"):
+        store.complete(thread, digest, changed, None, "complete")
+    cached = store.claim(thread["thread_id"], digest)
+    assert cached.ticket == ticket and cached.usage_status == "partial"
+    assert store.detail(row["id"]) == saved
 
 
 def test_summary_matches_sqlite_tickets(monkeypatch):

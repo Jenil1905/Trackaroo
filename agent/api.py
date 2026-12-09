@@ -11,11 +11,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from .advisor import ASSETS, router as advisor_router
-from .advisor_store import AdvisorStore
+from .advisor_store import AdvisorStore, LegacyTicketUnconfirmed, ThreadConflict
 from .config import Settings
 from .llm import make_provider
-from .models import THREAD, TICKET, InvalidThread, InvalidTicket, validate_thread, validate_ticket
-from .orchestration import ThreadUsage, process_thread
+from .models import THREAD, TICKET, InvalidThread, InvalidTicket, validate_thread
+from .submissions import SubmissionPending, process_once
 from .tools import MockToolClient, ToolError
 
 
@@ -66,7 +66,12 @@ async def health() -> dict[str, str]:
             "content": {"application/json": {"schema": THREAD.schema}},
         }
     },
-    responses={200: {"content": {"application/json": {"schema": TICKET.schema}}}},
+    responses={
+        200: {"content": {"application/json": {"schema": TICKET.schema}}},
+        409: {"description": "Conflicting thread content or legacy ticket requiring reconciliation"},
+        422: {"description": "Invalid thread"},
+        503: {"description": "Processing pending; retry the identical payload"},
+    },
     response_model=None,
 )
 async def process(request: Request, response: Response) -> dict[str, Any]:
@@ -81,15 +86,22 @@ async def process(request: Request, response: Response) -> dict[str, Any]:
 
     try:
         thread = validate_thread(body)
-        usage = ThreadUsage()
-        identity: dict[str, str | None] = {}
-        ticket = await process_thread(thread, request.app.state.provider, usage, request.app.state.tools, identity)
-        validate_ticket(ticket)
-        await run_in_threadpool(request.app.state.advisor.save, thread, ticket, identity.get("name"))
-        response.headers["X-LLM-Usage"] = "complete" if usage.complete else "partial"
-        return ticket
-    except InvalidThread:
-        raise HTTPException(422, "invalid_thread") from None
+        result = await process_once(thread, request.app.state.advisor, request.app.state.provider, request.app.state.tools)
+        response.headers["X-Idempotent-Replay"] = str(result.replay).lower()
+        response.headers["X-LLM-Usage"] = result.usage_status
+        return result.ticket
+    except InvalidThread as exc:
+        raise HTTPException(422, str(exc)) from None
+    except ThreadConflict:
+        raise HTTPException(409, "Thread ID already exists with different content.") from None
+    except LegacyTicketUnconfirmed:
+        raise HTTPException(409, detail={
+            "code": "legacy_ticket_unconfirmed",
+            "message": "The original ticket receipt is missing. Reconcile this request with dealership records before taking further action.",
+        }) from None
+    except SubmissionPending:
+        raise HTTPException(503, "Processing pending. Retry the identical payload with the same thread ID.",
+                            headers={"Retry-After": "1"}) from None
     except InvalidTicket:
         raise HTTPException(500, "invalid_ticket") from None
     except ToolError:

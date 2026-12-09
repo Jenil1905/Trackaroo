@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from agent.api import app
 
 from agent.advisor_store import AdvisorStore, timestamp
+from agent.models import fingerprint
 from demo.manual_thread import fresh_thread
 from agent.tests.test_advisor import captured
 
@@ -32,14 +33,16 @@ def test_manual_payload_uses_current_clock_and_a_new_thread_id():
 def test_archive_overlay_only_matches_unmodified_imports(tmp_path):
     store = AdvisorStore(tmp_path/"advisor.sqlite3")
     root = Path(__file__).resolve().parents[2]
+    store.initialize()
+    changed, ticket = captured("D001")
+    changed["messages"][-1]["text"] += " Additional question"
+    digest = fingerprint(changed)
+    store.claim(changed["thread_id"], digest)
+    store.complete(changed, digest, ticket, None, "complete")
     store.initialize(root)
-    thread, ticket = captured("D001")
     with closing(store.connect()) as db, db:
         db.execute("DELETE FROM imports WHERE name='archive-calendar-1'")
         db.execute("UPDATE requests SET overview=json_remove(overview,'$.demo_calendar_offset_days')")
-    changed = deepcopy(thread)
-    changed["messages"][-1]["text"] += " Additional question"
-    store.save(changed,ticket,None)
     store.initialize()
     rows = store.rows()
     assert not next(r for r in rows if r["thread_id"]=="D001").get("demo_calendar_offset_days")

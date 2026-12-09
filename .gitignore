@@ -15,6 +15,9 @@ venv/
 *.sqlite-*
 *.sqlite3-*
 *.db-*
+*.sqlite.locks/
+*.sqlite3.locks/
+*.db.locks/
 
 # Python tooling and test caches
 __pycache__/

@@ -1,8 +1,9 @@
 """Check the extracted slot against the customer's actual scheduling language."""
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
+from .models import parse_timestamp
 from .signals import INJECTION
 
 BOOKING_INTENTS = {"service_booking", "pickup_drop", "reschedule"}
@@ -84,8 +85,8 @@ def reconcile_requested_date(thread: dict, data: dict) -> None:
     """Validate a proposed appointment independently of booking consent or customer lookup."""
     if not data["slot_requested"] or data["intent"] not in BOOKING_INTENTS:
         return
-    today = datetime.fromisoformat(thread["now"]).date()
-    messages = sorted(thread["messages"], key=lambda m: datetime.fromisoformat(m["ts"]), reverse=True)
+    today = parse_timestamp(thread["now"]).date()
+    messages = sorted(thread["messages"], key=lambda m: parse_timestamp(m["ts"]), reverse=True)
     for message in messages:
         if message["sender"] != "customer" or message["type"] == "forwarded":
             continue
@@ -142,7 +143,7 @@ def reconcile_requested_date(thread: dict, data: dict) -> None:
 def consented_slot(thread: dict, consent_id: str | None) -> dict[str, str] | None:
     if not consent_id:
         return None
-    messages = sorted(thread["messages"], key=lambda m: datetime.fromisoformat(m["ts"]))
+    messages = sorted(thread["messages"], key=lambda m: parse_timestamp(m["ts"]))
     indexes = [i for i, m in enumerate(messages) if m["id"] == consent_id]
     if len(indexes) != 1:
         return None
@@ -164,7 +165,7 @@ def consented_slot(thread: dict, consent_id: str | None) -> dict[str, str] | Non
         return None
     if re.search(r"\b(not (?:on |this |next )?|except |rather than )(?:friday|monday|tuesday|wednesday|thursday|saturday|sunday|tomorrow|morning|afternoon|evening)\b", text):
         return None
-    today = datetime.fromisoformat(thread["now"]).date()
+    today = parse_timestamp(thread["now"]).date()
     try:
         for later in messages[i+1:]:
             if later["sender"] != "customer" or later["type"] == "forwarded":
@@ -202,7 +203,7 @@ def consented_slot(thread: dict, consent_id: str | None) -> dict[str, str] | Non
 
 
 def final_cancellation(thread: dict) -> bool:
-    messages = sorted(thread["messages"], key=lambda m: datetime.fromisoformat(m["ts"]))
+    messages = sorted(thread["messages"], key=lambda m: parse_timestamp(m["ts"]))
     for message in reversed(messages):
         if message["sender"] != "customer" or message["type"] == "forwarded":
             continue

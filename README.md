@@ -72,7 +72,7 @@ You can substitute a local recording for the supplied development thread. Submit
 | Method and path | Contract |
 |---|---|
 | `GET /health` | Returns `{"status":"ok"}`. |
-| `POST /process` | Accepts one thread and returns one schema-validated ticket. Usage counts are per submission. The `X-LLM-Usage` header is `complete` or `partial`. |
+| `POST /process` | Accepts one thread and returns one schema-validated ticket. Replays return the stored ticket, including its original usage. See the retry contract below. |
 | `GET /api/advisor/summary` | Queue counts and dealership names. With `workspace=true`, includes the filtered list, matched count and selected detail in the same database snapshot. |
 | `GET /api/advisor/requests` | Request summaries, newest message activity first. |
 | `GET /api/advisor/requests/{id}` | Request details, chronological messages and sales evidence. Use the numeric advisor ID from the list. |
@@ -88,7 +88,26 @@ curl -sS http://localhost:8000/process \
   --data-binary @dev/labelled/threads/D001.json
 ```
 
-This runs the workflow and can create a ticket or consume a slot in the local mock.
+An already imported thread replays its archived result. A new thread runs the workflow and can create a ticket or consume a slot.
+
+### Thread identity and safe retries
+
+One thread ID identifies one immutable submitted payload. The service computes SHA-256 over the entire validated JSON object with sorted object keys and compact separators. JSON formatting and object key order are immaterial. Array order, string content, timestamps (including their spelling), dealership and every message field are significant. IDs are case-sensitive. Unicode and punctuation are supported. Blank thread IDs and duplicate message IDs return a validation error.
+
+| HTTP response | Meaning |
+| --- | --- |
+| 200, `X-Idempotent-Replay: false` | First confirmed result, including completion of a previously pending submission. |
+| 200, `X-Idempotent-Replay: true` | Completed earlier. Returns the original ticket and usage without calling a provider or dealership tool or changing advisor state. |
+| 409 | The ID already belongs to different content, including an in-flight submission. The original is protected. |
+| 409 with `detail.code` = `legacy_ticket_unconfirmed` | The identical historical request has no saved ticket receipt. Reconcile it with dealership records before taking further action. Resending cannot resolve this condition. |
+| 503 with `Retry-After` | Another worker is still busy or the ticket receipt is uncertain. Resend the identical original payload after the indicated delay. |
+| 400 / 415 / 422 | Malformed JSON / unsupported media type / invalid thread or message. A 422 identifies the offending field or rule. |
+
+After a timeout, keep the original thread ID, `now` and messages for every retry. Give a genuinely new conversation its own ID. If the first worker loses a ticket receipt, an identical retry resumes its saved booking decision using the same mock idempotency key. After completion, retries return the saved result even after an agent restart. `X-LLM-Usage` describes the original extraction (`complete` or `partial`), or `unknown` for older records without saved metering status.
+
+The legacy HTTP workflow attempted a ticket for every stored advisor request, including those whose booking status was `not_needed`. A null ticket ID in these rows leaves creation unconfirmed. Extraction-only output and pending plans can legitimately have a null ID. The mock offers no permitted read-only receipt lookup, and its create endpoint can write when a key is absent. The reconciliation response preserves the advisor record and makes no model or tool calls.
+
+Workers on the same host must share the SQLite database and its adjacent lock directory on a local filesystem supporting POSIX file locks (as in Docker Compose). The migration preserves existing rows, using the payload currently on disk as their identity.
 
 ## Tests and evaluation
 
@@ -114,7 +133,7 @@ The tests use mocked model responses and isolated databases. To serve the app fr
 
 All 60 responses passed schema validation. The archived mock audit recorded zero duplicate tickets and zero forbidden bookings. Endpoint latency was 6.397 s at p50 and 11.462 s at p95. These measurements apply to the labelled development set. The reproducible score replay uses the saved predictions and requires no inference. [Exact results](results.json) · [Official evaluation and replay](ai-logs/07-official-evaluation.md) · [Captured predictions](ai-logs/06-live-predictions.jsonl)
 
-For a **fresh live evaluation**, use a disposable mock and advisor database. The supplied runner resets the specified mock and submits the threads to the agent:
+For a **fresh live evaluation**, use a disposable mock and a fresh advisor database with `ADVISOR_IMPORT_HISTORY=0` so labelled threads actually run inference. The supplied runner resets the specified mock and submits the threads to the agent:
 
 ```sh
 python eval/run_dev.py --agent http://localhost:8000/process --tools http://localhost:8081 --threads dev/labelled/threads --out eval/outputs

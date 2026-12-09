@@ -1,3 +1,5 @@
+import importlib.util
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -19,3 +21,13 @@ def offline_dealership(monkeypatch: pytest.MonkeyPatch) -> None:
 def isolated_advisor_db(monkeypatch, tmp_path):
     monkeypatch.setenv("ADVISOR_DB_PATH", str(tmp_path / "advisor.sqlite3"))
     monkeypatch.setenv("ADVISOR_IMPORT_HISTORY", "0")
+
+
+@pytest.fixture
+def server():
+    path = Path(__file__).resolve().parents[2] / "mock-tools/app.py"
+    spec = importlib.util.spec_from_file_location("workflow_mock", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.cfg.min_delay_ms = module.cfg.max_delay_ms = module.cfg.failure_rate = 0
+    return module

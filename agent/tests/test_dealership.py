@@ -1,5 +1,4 @@
 import asyncio
-import importlib.util
 import json
 import os
 import subprocess
@@ -13,16 +12,6 @@ from agent.api import app
 from agent.llm import AttemptUsage
 from agent.orchestration import ThreadUsage, process_thread
 from agent.tools import MockToolClient, ticket_key
-
-
-@pytest.fixture
-def server():
-    path = Path(__file__).resolve().parents[2] / "mock-tools/app.py"
-    spec = importlib.util.spec_from_file_location("workflow_mock", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.cfg.min_delay_ms = module.cfg.max_delay_ms = module.cfg.failure_rate = 0
-    return module
 
 
 def message(text, number=1, sender="customer", phone="+917232425978", kind="text"):

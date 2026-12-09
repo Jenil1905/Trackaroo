@@ -4,9 +4,11 @@ import re
 from datetime import datetime
 from typing import Any
 
+from .models import parse_timestamp
+
 
 def own_messages(thread: dict) -> list[str]:
-    ordered = sorted(thread["messages"], key=lambda m: datetime.fromisoformat(m["ts"]))
+    ordered = sorted(thread["messages"], key=lambda m: parse_timestamp(m["ts"]))
     return [m["text"] for m in ordered if m["sender"] == "customer" and m["type"] != "forwarded"]
 
 
@@ -151,7 +153,7 @@ def reconcile_urgency(thread: dict, ticket: dict) -> None:
         return
     slot = ticket["requested_slot"]
     if slot:
-        days = (datetime.fromisoformat(slot["date"]).date() - datetime.fromisoformat(thread["now"]).date()).days
+        days = (datetime.fromisoformat(slot["date"]).date() - parse_timestamp(thread["now"]).date()).days
         if 0 <= days <= 1:
             ticket["urgency"] = "high"
         elif 2 <= days <= 6:

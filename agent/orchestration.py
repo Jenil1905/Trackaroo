@@ -4,9 +4,9 @@ import logging
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .dealership import finalize_ticket
+from .dealership import TicketPlan, issue_ticket, prepare_booking
 from .signals import grounded_lead, injection_attempt, reconcile_urgency
-from .tools import MockToolClient
+from .tools import MockToolClient, ToolError
 from .extraction import InvalidExtraction, parse_extraction
 from .llm import AttemptUsage, LLMProvider, ProviderError
 
@@ -49,10 +49,9 @@ def abstention(thread: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def process_thread(
+async def prepare_thread(
     thread: dict[str, Any], provider: LLMProvider | None, usage: ThreadUsage, tools: MockToolClient | None = None,
-    identity: dict[str, str | None] | None = None,
-) -> dict[str, Any]:
+) -> TicketPlan:
     ticket = abstention(thread)
     result = None
     outcome = "unconfigured"
@@ -102,9 +101,22 @@ async def process_thread(
         "attempts": [asdict(a) for a in usage.attempts],
         "complete": usage.complete, **ticket["usage"],
     }))
-    if tools is not None:
-        name = await finalize_ticket(thread, ticket, result, tools)
-        if identity is not None:
-            identity["name"] = name
+    plan = await prepare_booking(thread, ticket, result, tools) if tools is not None else TicketPlan(ticket)
     reconcile_urgency(thread, ticket)
-    return ticket
+    return plan
+
+
+async def process_thread(
+    thread: dict[str, Any], provider: LLMProvider | None, usage: ThreadUsage, tools: MockToolClient | None = None,
+    identity: dict[str, str | None] | None = None,
+) -> dict[str, Any]:
+    """Standalone workflow. The HTTP entry point checkpoints these phases around ticket creation."""
+    plan = await prepare_thread(thread, provider, usage, tools)
+    if tools is not None:
+        try:
+            await issue_ticket(plan, tools)
+        except ToolError:
+            plan.ticket["needs_human"] = True
+    if identity is not None:
+        identity["name"] = plan.name
+    return plan.ticket

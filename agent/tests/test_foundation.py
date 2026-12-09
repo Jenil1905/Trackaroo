@@ -9,7 +9,8 @@ import pytest
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
-from agent import api
+from agent import api, submissions
+from agent.dealership import TicketPlan
 from agent.config import Settings
 from agent.models import InvalidTicket, validate_ticket
 from agent.orchestration import abstention
@@ -97,10 +98,10 @@ def test_missing_required_input_stops_before_orchestration(
 ) -> None:
     del thread["messages"][0]["text"]
     process = Mock()
-    monkeypatch.setattr(api, "process_thread", process)
+    monkeypatch.setattr(submissions, "prepare_thread", process)
     response = client.post("/process", json=thread)
     assert response.status_code == 422
-    assert response.json() == {"detail": "invalid_thread"}
+    assert response.json() == {"detail": "messages.0.text is required"}
     process.assert_not_called()
 
 
@@ -143,7 +144,7 @@ def test_invalid_output_is_rejected_at_route(
 ) -> None:
     ticket = abstention(thread)
     ticket[section][field] = value
-    monkeypatch.setattr(api, "process_thread", AsyncMock(return_value=ticket))
+    monkeypatch.setattr(submissions, "prepare_thread", AsyncMock(return_value=TicketPlan(ticket)))
     response = client.post("/process", json=thread)
     assert response.status_code == 500
     assert response.json() == {"detail": "invalid_ticket"}
@@ -158,7 +159,7 @@ def test_errors_are_safe_and_distinct(
     client: TestClient, thread: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
     failure: Exception, status: int, detail: str,
 ) -> None:
-    monkeypatch.setattr(api, "process_thread", AsyncMock(side_effect=failure))
+    monkeypatch.setattr(submissions, "prepare_thread", AsyncMock(side_effect=failure))
     response = client.post("/process", json=thread)
     assert response.status_code == status
     assert response.json() == {"detail": detail}

@@ -3,11 +3,12 @@
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .advisor_workspace import REQUEST_LABELS, QueueView, filtered, summary
-from .models import validate_thread, validate_ticket
+from .models import fingerprint, parse_timestamp, validate_thread, validate_ticket
 
 
 # Shift only the captured January archive by whole weeks; its last requested date then falls on Dec 8.
@@ -15,7 +16,7 @@ ARCHIVE_SHIFT_DAYS = -49
 
 
 def timestamp(value: str) -> datetime:
-    return datetime.fromisoformat(value).astimezone(timezone.utc)
+    return parse_timestamp(value).astimezone(timezone.utc)
 
 
 def overview(thread: dict, ticket: dict, name: str | None) -> dict:
@@ -36,6 +37,21 @@ def needs_attention(row: dict) -> bool:
     return row["status"] != "resolved" and (
         row["status"] == "follow_up" or row["review_needed"] or row["angry"] or row["attention_reason"] != "none"
     )
+
+
+class ThreadConflict(Exception):
+    """The thread ID belongs to another validated payload."""
+
+
+class LegacyTicketUnconfirmed(Exception):
+    """A saved advisor request lacks a confirmed dealership ticket receipt."""
+
+
+@dataclass
+class Submission:
+    ticket: dict | None
+    plan: dict | None
+    usage_status: str
 
 
 class AdvisorStore:
@@ -62,6 +78,29 @@ class AdvisorStore:
                 CREATE TABLE IF NOT EXISTS imports (name TEXT PRIMARY KEY);
             """)
             db.execute("BEGIN IMMEDIATE")
+            # Migrate old volumes in place, before imports or /process can see a partial backfill.
+            columns = {r["name"] for r in db.execute("PRAGMA table_xinfo(requests)")}
+            if "fingerprint" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''")
+                for row in db.execute("SELECT id,thread FROM requests"):
+                    db.execute("UPDATE requests SET fingerprint=? WHERE id=?",
+                               (fingerprint(json.loads(row["thread"])), row["id"]))
+            if "usage_status" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN usage_status TEXT NOT NULL DEFAULT 'unknown'")
+            if "ticket_receipt_missing" not in columns:
+                # Every historical HTTP writer with advisor persistence attempted create_ticket.
+                # Extraction-only results and pre-dispatch plans never lived in this table.
+                db.execute("""ALTER TABLE requests ADD COLUMN ticket_receipt_missing INTEGER
+                    GENERATED ALWAYS AS (NULLIF(json_extract(ticket, '$.booking.ticket_id'), '') IS NULL) VIRTUAL""")
+            db.execute("""CREATE TABLE IF NOT EXISTS pending_submissions (
+                thread_id TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL, plan TEXT,
+                usage_status TEXT NOT NULL DEFAULT 'unknown')""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS protect_processed_request
+                BEFORE UPDATE OF thread_id,thread,ticket,activity,fingerprint,usage_status ON requests
+                BEGIN SELECT RAISE(ABORT, 'processed request is immutable'); END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS require_request_fingerprint BEFORE INSERT ON requests
+                WHEN length(NEW.fingerprint) != 64
+                BEGIN SELECT RAISE(ABORT, 'missing request fingerprint'); END""")
             imported = db.execute("SELECT 1 FROM imports WHERE name='evaluation-06'").fetchone()
             if not imported:
                 if history is None:
@@ -93,33 +132,56 @@ class AdvisorStore:
                     db.execute("UPDATE requests SET overview=json_set(overview, '$.demo_calendar_offset_days', ?)"
                                " WHERE thread_id=?", (ARCHIVE_SHIFT_DAYS, tid))
             else:
-                self.write(db, thread, ticket, names.get(ticket["customer_id"]), historical=True)
+                if not db.execute("SELECT 1 FROM pending_submissions WHERE thread_id=?", (tid,)).fetchone():
+                    self._insert(db, thread, ticket, names.get(ticket["customer_id"]), fingerprint(thread),
+                                 record.get("usage_metadata", "unknown"), historical=True)
 
     @staticmethod
-    def write(db: sqlite3.Connection, thread: dict, ticket: dict, name: str | None, historical: bool) -> None:
+    def _insert(db: sqlite3.Connection, thread: dict, ticket: dict, name: str | None,
+                digest: str, usage_status: str, historical: bool = False) -> None:
         info = overview(thread, ticket, name)
-        query = """INSERT INTO requests(thread_id,thread,ticket,overview,activity) VALUES(?,?,?,?,?)
-                   ON CONFLICT(thread_id) """
+        query = """INSERT INTO requests(thread_id,thread,ticket,overview,activity,fingerprint,usage_status)
+                   VALUES(?,?,?,?,?,?,?)"""
         if historical:
             info["demo_calendar_offset_days"] = ARCHIVE_SHIFT_DAYS
-            query += "DO NOTHING"
-        else:
-            # Compare named values so older JSON key order cannot invalidate a review.
-            paths = "', '".join((
-                "$.booking.status", "$.booking.slot_id", "$.booking.ticket_id", "$.requested_slot.date",
-                "$.requested_slot.window", "$.customer_id", "$.vehicle.model", "$.vehicle.reg_number",
-            ))
-            query += f"""DO UPDATE SET thread=excluded.thread, ticket=excluded.ticket,
-                       overview=excluded.overview, activity=excluded.activity, version=requests.version+1,
-                       reviewed=CASE WHEN json_extract(requests.ticket, '{paths}') = json_extract(excluded.ticket, '{paths}')
-                                  THEN requests.reviewed ELSE 0 END
-                       WHERE excluded.activity >= requests.activity"""
-        db.execute(query, (thread["thread_id"], json.dumps(thread), json.dumps(ticket, sort_keys=True),
-                           json.dumps(info), info["last_activity"]))
+            query += " ON CONFLICT(thread_id) DO NOTHING"
+        db.execute(query, (thread["thread_id"], json.dumps(thread), json.dumps(ticket),
+                           json.dumps(info), info["last_activity"], digest, usage_status))
 
-    def save(self, thread: dict, ticket: dict, name: str | None) -> None:
+    def claim(self, thread_id: str, digest: str) -> Submission:
         with closing(self.connect()) as db, db:
-            self.write(db, thread, ticket, name, historical=False)
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT fingerprint,ticket,usage_status,ticket_receipt_missing FROM requests WHERE thread_id=?",
+                             (thread_id,)).fetchone()
+            if row:
+                if row["fingerprint"] != digest:
+                    raise ThreadConflict
+                if row["ticket_receipt_missing"]:
+                    raise LegacyTicketUnconfirmed
+                return Submission(json.loads(row["ticket"]), None, row["usage_status"])
+            row = db.execute("SELECT fingerprint,plan,usage_status FROM pending_submissions WHERE thread_id=?",
+                             (thread_id,)).fetchone()
+            if row:
+                if row["fingerprint"] != digest:
+                    raise ThreadConflict
+                return Submission(None, json.loads(row["plan"]) if row["plan"] else None, row["usage_status"])
+            db.execute("INSERT INTO pending_submissions(thread_id,fingerprint) VALUES(?,?)", (thread_id,digest))
+            return Submission(None, None, "unknown")
+
+    def checkpoint(self, thread_id: str, digest: str, plan: dict, usage_status: str) -> None:
+        with closing(self.connect()) as db, db:
+            count = db.execute("UPDATE pending_submissions SET plan=?,usage_status=? WHERE thread_id=? AND fingerprint=?",
+                               (json.dumps(plan), usage_status, thread_id, digest)).rowcount
+            if count != 1:
+                raise RuntimeError("Missing processing claim")
+
+    def complete(self, thread: dict, digest: str, ticket: dict, name: str | None, usage_status: str) -> None:
+        with closing(self.connect()) as db, db:
+            count = db.execute("DELETE FROM pending_submissions WHERE thread_id=? AND fingerprint=?",
+                               (thread["thread_id"], digest)).rowcount
+            if count != 1:
+                raise RuntimeError("Missing processing claim")
+            self._insert(db, thread, ticket, name, digest, usage_status)
 
     @staticmethod
     def row(record: sqlite3.Row) -> dict:
