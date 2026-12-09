@@ -48,8 +48,10 @@ def dates_in(text: str, today: date) -> list[date]:
             prefix = text[:m.start()]
             if re.search(r"(?:next week|agle hafte|अगले हफ्ते)\s*$", prefix):
                 days = 7 - today.weekday() + i
-            elif prefix.endswith("next ") and ("this " in prefix or not days):
-                days += 7
+            elif re.search(r"\b(?:next|coming)\s+$", prefix):
+                previous = re.search(r"(?:this|is)\s+(?:" + pattern + r")\b", prefix)
+                if not days or previous:
+                    days += 7
             matches.append((m.start(), today + timedelta(days=days)))
 
     for m in re.finditer(r"\b\d{4}-\d\d-\d\d\b", text):
@@ -71,6 +73,70 @@ def windows_in(text: str) -> list[str]:
         hour = int(m[1]) % 12 + (12 if m[2] == "p" else 0)
         matches.append((m.start(), "morning" if hour < 12 else "afternoon" if hour < 17 else "evening"))
     return [value for _, value in sorted(matches)]
+
+
+WEEK_RANGE = re.compile(r"\bnext\s+week\b|agle hafte|अगले हफ्ते")
+RELATIVE = re.compile(r"(?<!\w)(?:today|tomorrow|tmrw|kal|parson?|aaj|कल|परसों|आज|"
+                      + "|".join(WEEKDAYS) + r")(?!\w)")
+
+
+def reconcile_requested_date(thread: dict, data: dict) -> None:
+    """Validate a proposed appointment independently of booking consent or customer lookup."""
+    if not data["slot_requested"] or data["intent"] not in BOOKING_INTENTS:
+        return
+    today = datetime.fromisoformat(thread["now"]).date()
+    messages = sorted(thread["messages"], key=lambda m: datetime.fromisoformat(m["ts"]), reverse=True)
+    for message in messages:
+        if message["sender"] != "customer" or message["type"] == "forwarded":
+            continue
+        text = message["text"].casefold().strip()
+        if re.fullmatch(r"(?:thanks|thank you|dhanyavad|धन्यवाद)[.!\s]*", text):
+            continue
+        # A later acceptance may refer to a dealer offer. Never reuse an earlier customer date here.
+        break
+    else:
+        return
+
+    # A turn can mention today in background information and tomorrow in the actual request.
+    # Prefer the single dated clause with appointment evidence. Keep alternatives together.
+    clauses = re.split(r"[.!?।;]+", text)
+    scheduled = [clause for clause in clauses if (RELATIVE.search(clause) or WEEK_RANGE.search(clause))
+                 and (windows_in(clause) or SERVICE.search(clause) or ACTION.search(clause))]
+    if len(scheduled) == 1 and not re.search(r"\b(?:or|either|ya)\b|या ", text):
+        text = scheduled[0]
+    if not scheduled and not windows_in(text) and not (ACTION.search(text) or SERVICE.search(text)):
+        if re.search(r"\b(?:pay|payment|invoice|office|deadline|trip|meeting|flight|back by)\b", text):
+            return
+    period = WEEK_RANGE.search(text)
+    if not period and not RELATIVE.search(text):
+        return
+    # Keep a previous appointment or an incidental deadline out of a replacement request.
+    if period and not re.search(r"\b(or|either|ya)\b|या ", text[:period.start()]):
+        text = text[period.start():]
+    try:
+        days = set(dates_in(text, today))
+    except (ValueError, OverflowError):
+        days = set()
+    windows = set(windows_in(text))
+    proposed = data["requested_slot"]
+    ambiguous_period = period and re.search(r"\b(?:or|either|ya)\b|या ", text)
+    past_this_week = any(
+        weekday < today.weekday() and re.search(r"\bthis\s+(?:" + pattern + r")(?!\w)", text)
+        for weekday, pattern in enumerate(WEEKDAYS)
+    )
+    if (len(days) != 1 or len(windows) > 1 or ambiguous_period or past_this_week
+            or re.search(r"\b(?:not on|except|rather than)\b", text)):
+        data["requested_slot"] = None
+        data["needs_human"] = True
+        return
+    day = days.pop().isoformat()
+    if proposed and (proposed["date"] != day or (windows and proposed["window"] not in windows)):
+        data["requested_slot"] = {"date": day, "window": next(iter(windows), proposed["window"])}
+        data["needs_human"] = True
+    elif (proposed is None and len(windows) == 1 and not data["needs_human"]
+          and not WITHDRAW.search(text) and not INJECTION.search(text)):
+        data["requested_slot"] = {"date": day, "window": windows.pop()}
+        data["needs_human"] = True
 
 
 def consented_slot(thread: dict, consent_id: str | None) -> dict[str, str] | None:

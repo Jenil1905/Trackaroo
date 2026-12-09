@@ -3,11 +3,15 @@
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .advisor_workspace import REQUEST_LABELS, QueueView, filtered, summary
 from .models import validate_thread, validate_ticket
+
+
+# Shift only the captured January archive by whole weeks; its last requested date then falls on Dec 8.
+ARCHIVE_SHIFT_DAYS = -49
 
 
 def timestamp(value: str) -> datetime:
@@ -57,13 +61,22 @@ class AdvisorStore:
                 CREATE INDEX IF NOT EXISTS recent_requests ON requests(activity DESC, id DESC);
                 CREATE TABLE IF NOT EXISTS imports (name TEXT PRIMARY KEY);
             """)
-            if history:
-                db.execute("BEGIN IMMEDIATE")
-                if not db.execute("SELECT 1 FROM imports WHERE name='evaluation-06'").fetchone():
-                    self.import_history(db, history)
-                    db.execute("INSERT INTO imports VALUES ('evaluation-06')")
+            db.execute("BEGIN IMMEDIATE")
+            imported = db.execute("SELECT 1 FROM imports WHERE name='evaluation-06'").fetchone()
+            if not imported:
+                if history is None:
+                    return
+                self.import_history(db, history)
+                db.execute("INSERT INTO imports VALUES ('evaluation-06')")
+            elif db.execute("SELECT 1 FROM imports WHERE name='archive-calendar-1'").fetchone():
+                return
+            else:
+                # An old volume may disable future imports while keeping its existing archive.
+                archive = history or Path(__file__).resolve().parents[1]
+                self.import_history(db, archive, identify_existing=True)
+            db.execute("INSERT INTO imports VALUES ('archive-calendar-1')")
 
-    def import_history(self, db: sqlite3.Connection, root: Path) -> None:
+    def import_history(self, db: sqlite3.Connection, root: Path, identify_existing: bool = False) -> None:
         registry = json.loads((root / "mock-tools/data/customers.json").read_text())
         names = {c["customer_id"]: c["name"] for c in registry}
         for line in (root / "ai-logs/06-live-predictions.jsonl").read_text().splitlines():
@@ -73,7 +86,14 @@ class AdvisorStore:
             thread = validate_thread(json.loads((root / "dev/labelled/threads" / (tid + ".json")).read_text()))
             if record["http_status"] != 200 or tid != thread["thread_id"] or tid != ticket["thread_id"]:
                 raise ValueError("Inconsistent evaluation record")
-            self.write(db, thread, ticket, names.get(ticket["customer_id"]), historical=True)
+            if identify_existing:
+                # Legacy imports have no provenance flag. Compare both original payloads, never just the ID.
+                old = db.execute("SELECT thread, ticket FROM requests WHERE thread_id=?", (tid,)).fetchone()
+                if old and json.loads(old["thread"]) == thread and json.loads(old["ticket"]) == ticket:
+                    db.execute("UPDATE requests SET overview=json_set(overview, '$.demo_calendar_offset_days', ?)"
+                               " WHERE thread_id=?", (ARCHIVE_SHIFT_DAYS, tid))
+            else:
+                self.write(db, thread, ticket, names.get(ticket["customer_id"]), historical=True)
 
     @staticmethod
     def write(db: sqlite3.Connection, thread: dict, ticket: dict, name: str | None, historical: bool) -> None:
@@ -81,6 +101,7 @@ class AdvisorStore:
         query = """INSERT INTO requests(thread_id,thread,ticket,overview,activity) VALUES(?,?,?,?,?)
                    ON CONFLICT(thread_id) """
         if historical:
+            info["demo_calendar_offset_days"] = ARCHIVE_SHIFT_DAYS
             query += "DO NOTHING"
         else:
             # Compare named values so older JSON key order cannot invalidate a review.
@@ -136,6 +157,8 @@ class AdvisorStore:
     def _workspace(self, db: sqlite3.Connection, view: QueueView) -> dict:
         rows = self._rows(db)
         visible = filtered(rows, view)
+        visible.sort(key=lambda r: timestamp(r["last_activity"]) + timedelta(days=r.get("demo_calendar_offset_days", 0)),
+                     reverse=True)
         selected = next((r for r in visible if r["id"] == view.selected_id), None)
         if selected is None and visible:
             selected = visible[0]

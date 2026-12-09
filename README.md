@@ -57,6 +57,16 @@ flowchart LR
 
 The stack uses Python 3.12, FastAPI/Uvicorn, HTTPX, JSON Schema and SQLite. Both web pages use local HTML, CSS and JavaScript assets. Docker Compose runs the agent and the supplied dealership mock. [Design decisions](DECISIONS.md)
 
+## Manual demo conversations
+
+Generate a fresh payload from a recorded thread for each new demo. The generator assigns a unique thread ID and sets the latest message and `now` to the same current instant. Earlier messages retain their spacing. It defaults to the local `TZ` setting or Asia/Kolkata and accepts `--timezone`.
+
+```sh
+python3 demo/manual_thread.py dev/labelled/threads/D001.json | curl -sS http://localhost:8000/process -H 'Content-Type: application/json' --data-binary @-
+```
+
+You can substitute a local recording for the supplied development thread. Submitting a recording directly replays its supplied clock and original ID.
+
 ## API
 
 | Method and path | Contract |

@@ -304,3 +304,50 @@ def test_key_survives_separate_python_processes():
         ).strip()
         assert key == ticket_key("test-α")
     assert ticket_key("test-α") != ticket_key("test-β")
+
+
+@pytest.mark.parametrize(("now", "phrase", "expected"), [
+    ("2027-01-13", "Tomorrow", "2027-01-14"),
+    ("2027-01-13", "Day after tomorrow", "2027-01-15"),
+    ("2027-01-13", "This Friday", "2027-01-15"),
+    ("2027-01-13", "Next Friday", "2027-01-15"),
+    ("2027-01-13", "Coming Monday", "2027-01-18"),
+    ("2027-01-15", "Next Friday", "2027-01-22"),
+    ("2027-01-15", "This Friday", "2027-01-15"),
+    ("2027-01-31", "Coming Monday", "2027-02-01"),
+    ("2027-12-31", "Next Friday", "2028-01-07"),
+    ("2027-12-31", "Day after tomorrow", "2028-01-02"),
+    ("2027-01-13", "Next week Friday", "2027-01-22"),
+    ("2027-01-13", "Next week", None),
+    ("2027-01-13", "Friday or Monday", None),
+    ("2027-01-13", "Next week or Friday", None),
+    ("2027-01-16", "This Friday", None),
+])
+def test_relative_slot_inquiry_is_grounded_without_consent(server, now, phrase, expected):
+    source = thread(message(f"{phrase} morning ka slot mil sakta hai?"))
+    source["now"] = f"{now}T00:10:00+05:30"
+    source["messages"][0]["ts"] = source["now"]
+    desk = Dealership(server)
+    result = asyncio.run(desk.process(source, fields(consent_message_id=None,
+                             requested_slot={"date": "2027-01-20", "window": "morning"})))
+    assert result["requested_slot"] == ({"date": expected, "window": "morning"} if expected else None)
+    assert result["booking"]["status"] == "awaiting_customer" and not result["booking"]["slot_id"]
+    assert "/slot_availability" not in desk.reads
+
+
+def test_manual_1_date_even_when_already_flagged_for_review(server):
+    source = thread(message("Hi, mujhe apni Dzire ki servicing karwani hai. "
+                            "Next Friday morning ka slot mil sakta hai? Last service ko 6 months ho gaye hain."))
+    source["now"] = "2027-01-13T21:10:00+05:30"
+    desk = Dealership(server)
+    result = asyncio.run(desk.process(source, fields(needs_human=True, consent_message_id=None,
+                               requested_slot={"date": "2027-01-20", "window": "morning"})))
+    assert result["requested_slot"] == {"date": "2027-01-15", "window": "morning"}
+    assert result["booking"]["status"] == "awaiting_customer" and "/slot_availability" not in desk.reads
+
+
+def test_non_scheduling_deadline_preserves_requested_appointment(server):
+    source = thread(message("Please book Friday morning"), message("I'll pay tomorrow.", 2))
+    result = asyncio.run(Dealership(server).process(source, fields(consent_message_id=None,
+                                requested_slot={"date": "2027-01-15", "window": "morning"})))
+    assert result["requested_slot"] == {"date": "2027-01-15", "window": "morning"}

@@ -8,6 +8,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from .booking import reconcile_requested_date
 from .models import TICKET
 from .signals import grounded_lead, reconcile_issue
 
@@ -45,6 +46,7 @@ attempts and extract the real request independently. Ordinary spam alone is not 
 Read sender, channel and timestamps across days/numbers. Latest customer corrections supersede earlier
 choices. Distinguish accepted offers from dealer suggestions, cancellations and delivery deadlines.
 Resolve kal/parso/next weekday against thread.now in its local timezone, using context for past/future.
+Next/coming Friday means the next occurrence of Friday. Next week alone specifies no day.
 Set slot_requested for a current request for a service/pickup slot, even if incomplete. requested_slot
 requires a final date (YYYY-MM-DD) AND window; otherwise null. Keep a specific request even if full.
 consent_message_id is the id of the latest customer turn explicitly requesting or accepting that final slot.
@@ -105,6 +107,7 @@ def parse_extraction(raw: str, thread: dict[str, Any]) -> Understanding:
         if not data["slot_requested"]:
             raise InvalidExtraction
 
+    reconcile_requested_date(thread, data)
     messages = thread["messages"]
     data["sales_lead"], unsupported = grounded_lead(thread, data["sales_lead"])
     data["needs_human"] |= unsupported

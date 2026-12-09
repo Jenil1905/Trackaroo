@@ -13,17 +13,70 @@
     <a class="skip" href="#main">Skip to requests</a>
     <div class="shell">
       <aside class="sidebar">
-        <a class="brand" href="/app"
-          ><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>Trackaroo</a
-        >
-        <div class="sidebody">
+        <div class="sidehead">
+          <a class="brand" href="/app" aria-label="Trackaroo service desk"
+            ><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span
+            ><span class="wordmark">Trackaroo</span></a
+          >
+          <button
+            id="sidebar-toggle"
+            class="side-toggle"
+            aria-controls="workspace-nav"
+            aria-expanded="true"
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
+          >
+            <span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="toggle-glyph" data-icon="sidebar" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div class="sidebody" id="workspace-nav">
           <div class="navlabel">Workspace</div>
-          <nav aria-label="Workspace">
-            <button data-view="queue" class="active"><i data-icon="inbox"></i>Request queue</button>
-            <button data-view="attention">
-              <i data-icon="flag"></i>Needs attention<span id="nav-attention"></span>
+          <nav aria-label="Request queues">
+            <button
+              data-view="queue"
+              data-filter="active"
+              title="Active requests"
+              aria-label="Active requests"
+            >
+              <i data-icon="inbox"></i><span class="navtext">Active requests</span
+              ><strong data-count="active">—</strong>
             </button>
-            <button data-view="sales"><i data-icon="spark"></i>Sales opportunities</button>
+            <button
+              data-view="attention"
+              data-filter="all"
+              title="Needs attention"
+              aria-label="Needs attention"
+            >
+              <i data-icon="flag"></i><span class="navtext">Needs attention</span
+              ><strong data-count="attention">—</strong>
+            </button>
+            <button
+              data-view="queue"
+              data-filter="awaiting"
+              title="Awaiting booking"
+              aria-label="Awaiting booking"
+            >
+              <i data-icon="calendar"></i><span class="navtext">Awaiting booking</span
+              ><strong data-count="awaiting">—</strong>
+            </button>
+            <button data-view="queue" data-filter="resolved" title="Completed" aria-label="Completed">
+              <i data-icon="circlecheck"></i><span class="navtext">Completed</span
+              ><strong data-count="completed">—</strong>
+            </button>
+            <button data-view="queue" data-filter="all" title="All requests" aria-label="All requests">
+              <i data-icon="grid"></i><span class="navtext">All requests</span
+              ><strong data-count="total">—</strong>
+            </button>
+            <button
+              data-view="sales"
+              data-filter="all"
+              title="Sales opportunities"
+              aria-label="Sales opportunities"
+            >
+              <i data-icon="spark"></i><span class="navtext">Sales opportunities</span
+              ><strong data-count="opportunities">—</strong>
+            </button>
           </nav>
         </div>
         <div class="lanes" aria-hidden="true"><b></b><b></b><b></b><b></b><b></b></div>
@@ -34,25 +87,27 @@
       </aside>
       <div class="workspace">
         <header class="topbar">
-          <div class="crumb">
-            <i data-icon="grid"></i><span>Workspace</span><b>/</b><strong id="crumb">Request queue</strong>
-          </div>
+          <span class="desk-name">Service desk</span>
           <div class="location"><i data-icon="pin"></i><span id="location">Service desk</span></div>
         </header>
         <main id="main" tabindex="-1">
           <div class="pagehead">
-            <div>
+            <div class="queue-heading">
               <h1 id="page-title">Request queue</h1>
-              <p id="subtitle">Customer conversations, bookings and follow-ups.</p>
+              <select
+                id="filter"
+                class="secondary-filter"
+                aria-label="Filter by handling status"
+                hidden
+              ></select>
             </div>
             <button id="refresh" class="btn refresh"><i data-icon="refresh"></i>Refresh</button>
           </div>
-          <section class="metrics" aria-label="Request overview" id="metrics" aria-busy="true"></section>
           <div id="notice" role="status" aria-live="polite"></div>
           <div class="desk">
             <section class="panel listpanel" aria-labelledby="list-title">
               <div class="paneltitle">
-                <h2 id="list-title">Customer requests</h2>
+                <h2 id="list-title">Requests</h2>
                 <span id="list-count" class="count"></span>
               </div>
               <div class="listtools">
@@ -64,16 +119,12 @@
                     placeholder="Search name, vehicle or number"
                     aria-label="Search requests"
                 /></label>
-                <div class="filterline">
-                  <i data-icon="filter"></i
-                  ><select id="filter" aria-label="Filter requests"></select
-                  ><span id="sort-label">Latest first</span>
-                </div>
               </div>
               <div class="requests" id="requests" aria-live="polite">
                 <p class="placeholder">Loading requests…</p>
               </div>
             </section>
+            <button id="back-list" class="btn">← Back to requests</button>
             <section id="detail" class="panel detailpanel" aria-label="Selected request" aria-busy="true">
               <div class="empty">Loading conversation…</div>
             </section>

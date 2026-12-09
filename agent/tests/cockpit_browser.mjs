@@ -148,24 +148,22 @@ async function main() {
   const rows = () => read("/api/advisor/requests");
   const done = () => until("document.querySelector('#detail')?.getAttribute('aria-busy')==='false'");
   async function select(row) {
+    if (await js("document.querySelector('#back-list').offsetWidth > 0")) await click("#back-list");
     await click('.row[data-id="' + row.id + '"]');
     await done();
     assert.equal(await js("document.querySelector('.row.current').dataset.id"), String(row.id));
   }
   async function filter(value) {
-    await change("#filter", value);
+    await click('nav [data-view="queue"][data-filter="' + value + '"]');
     await done();
   }
   async function metrics() {
     const summary = await read("/api/advisor/summary");
-    const numbers = await js(
-      "[...document.querySelectorAll('.metric strong')].map(n=>Number(n.textContent))",
+    const counters = await js(
+      "Object.fromEntries([...document.querySelectorAll('nav [data-count]')].map(n=>[n.dataset.count,Number(n.textContent)]))",
     );
-    assert.deepEqual(
-      numbers,
-      ["active", "completed", "attention", "awaiting", "opportunities"].map((k) => summary[k]),
-    );
-    assert.equal(await js("Number(document.querySelector('#nav-attention').textContent)"), summary.attention);
+    for (const key of ["active", "completed", "attention", "total", "awaiting", "opportunities"])
+      assert.equal(counters[key], summary[key]);
     assert.equal(
       await js("Number(document.querySelector('#list-count').textContent)"),
       await js("document.querySelectorAll('.row').length"),
@@ -193,13 +191,85 @@ async function main() {
   await until("document.querySelector('.row.current') && !document.querySelector('#detail').inert");
   for (const [width, height] of [
     [1440, 900],
+    [768, 1024],
     [390, 844],
+    [320, 700],
   ]) {
     await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    const toggleState = () => js("document.querySelector('#sidebar-toggle').getAttribute('aria-expanded')");
+    if ((await toggleState()) === "false") await click("#sidebar-toggle");
+    assert.ok(await js("document.querySelector('.navtext').offsetWidth>0"));
+    assert.ok(
+      await js(
+        "document.querySelector('#sidebar-toggle').getBoundingClientRect().left - document.querySelector('.wordmark').getBoundingClientRect().right >= 14",
+      ),
+    );
+    await click("#sidebar-toggle");
+    assert.ok(
+      await js(
+        "document.querySelector('.navtext').offsetWidth===0 && document.querySelector('nav strong').offsetWidth===0",
+      ),
+    );
+    await cdp("Page.reload");
+    await until("document.querySelector('.row.current') && !document.querySelector('#detail').inert");
+    assert.equal(await toggleState(), "false");
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: width - 1, y: height - 1 });
+    assert.ok(
+      await js(
+        "document.querySelector('#sidebar-toggle .brandmark').offsetWidth>0 && !document.querySelector('#sidebar-toggle .toggle-glyph').offsetWidth",
+      ),
+    );
+    const center = await js(
+      "(()=>{const r=document.querySelector('#sidebar-toggle').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()",
+    );
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", ...center });
+    if (await js("matchMedia('(hover:hover)').matches"))
+      assert.ok(
+        await js(
+          "document.querySelector('#sidebar-toggle .toggle-glyph').offsetWidth>0 && !document.querySelector('#sidebar-toggle .brandmark').offsetWidth",
+        ),
+      );
+    await click("#sidebar-toggle");
+    await click('nav [data-view="attention"]');
+    await done();
+    const attentionIds = (await rows())
+      .filter((r) => r.attention && r.status !== "resolved")
+      .map((r) => r.id)
+      .sort();
+    assert.deepEqual(
+      (await js("[...document.querySelectorAll('.row')].map(b=>Number(b.dataset.id))")).sort(),
+      attentionIds,
+    );
+    await filter("active");
+    assert.ok(await js("document.querySelector('.pagehead #filter').offsetWidth > 0"));
+    await change("#filter", "new");
+    await done();
+    assert.equal(await js("document.querySelector('#page-title').textContent"), "Active requests");
+    assert.ok(await js("!document.querySelector('#requests').textContent.includes('Read customer message')"));
+    const newIds = (await rows())
+      .filter((r) => r.status === "new")
+      .map((r) => r.id)
+      .sort();
+    assert.deepEqual(
+      (await js("[...document.querySelectorAll('.row')].map(b=>Number(b.dataset.id))")).sort(),
+      newIds,
+    );
+    await change("#filter", "active");
+    await done();
     const all = await rows();
     const row = all.find((r) => r.booking.status === "awaiting_customer" && !r.booking_reviewed);
     const before = await metrics();
     await select(row);
+    assert.ok(await js("document.querySelector('#detail').offsetWidth>0"));
+    const day = await js("document.querySelector('.day span').textContent");
+    assert.ok(day.includes("2026"), day);
+    await click('[data-tab="details"]');
+    const refs = await js(
+      "Object.fromEntries([...document.querySelectorAll('.facts div')].map(d=>[d.firstElementChild.textContent,d.lastElementChild.textContent]))",
+    );
+    assert.equal(refs["Thread ID"], row.thread_id);
+    assert.equal(refs["Ticket ID"], row.booking.ticket_id || "Unconfirmed");
+    if (row.customer_id) assert.equal(refs["Customer ID"], row.customer_id);
     await click('[data-tab="booking"]');
     await click('[data-action="review_booking"]');
     await done();
@@ -228,10 +298,12 @@ async function main() {
     await select(row);
     await checkPanel(row, "resolved");
     await filter("all");
+    await select(row);
     await checkPanel(row, "resolved");
     await change("#handling", "in_progress");
     await done();
     await filter("active");
+    await select(row);
     await checkPanel(row, "in_progress");
     assert.equal((await metrics()).active, before.active);
     console.log(
@@ -267,6 +339,12 @@ async function main() {
   await done();
   assert.equal((await read(url)).status, "in_progress");
   // Deliver a real, older response after a later selection, even if the first request was aborted.
+  await cdp("Emulation.setDeviceMetricsOverride", {
+    width: 1440,
+    height: 900,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
   const [a, b] = (await rows()).filter((r) => r.id !== currentId).slice(0, 2);
   await js(
     "window.fetch=async (url,opts)=>{window.fetch=window.realFetch;const result=await window.realFetch(url,{...opts,signal:undefined});await new Promise(resolve=>window.releaseRead=resolve);return result}",
