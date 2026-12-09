@@ -16,6 +16,12 @@ WEEKDAYS = (
 WINDOWS = {"morning": r"morning|subah|सुबह", "afternoon": r"afternoon|dopahar|दोपहर",
            "evening": r"evening|shaam|sham|शाम"}
 MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+MONTH_NAME = rf"(?P<month>{'|'.join(MONTHS)})[a-z]*"
+OPTIONAL_YEAR = r"(?:(?:,\s*|\s+)(?P<year>\d{4}))?\b"
+MONTH_DATES = (
+    re.compile(rf"\b(?P<day>\d{{1,2}})[- ]+{MONTH_NAME}{OPTIONAL_YEAR}"),
+    re.compile(rf"\b{MONTH_NAME}\s+(?P<day>\d{{1,2}})(?:st|nd|rd|th)?{OPTIONAL_YEAR}"),
+)
 YES = re.compile(r"^\s*(yes|yep|ok(?:ay)?|confirmed|please do|fine|go ahead|sounds good|haan|han\b|हाँ|हां|ठीक|ठिक)", re.I)
 ACTION = re.compile(
     r"\b(book|reschedule|shift|move|schedule|make it|bring|pick[ -]?up|picked up|"
@@ -24,6 +30,7 @@ ACTION = re.compile(
     r"|करवा|रख दो|कर दीजिए|कर दो|आ जाऊँ|बुक", re.I)
 WITHDRAW = re.compile(
     r"\b(cancel|never\s?mind|hold off|not yet|don.t book|do not book|no longer|don.t want to book|do not want to book|"
+    r"not (?:yet )?ready to (?:book|schedule|confirm)|"
     r"let me check|will confirm|just (?:asking|checking)|only (?:asking|checking)|"
     r"availability only|mat (?:kar|book)|batat[ai] hu|baad mein|not sure|instead of booking|can.t (?:come|bring|do|make)|cannot (?:come|bring|make)|won.t be coming)\b"
     r"|बुक मत|रद्द|बाद में|अभी नहीं", re.I)
@@ -35,7 +42,12 @@ SERVICE = re.compile(
 CORRECTION = re.compile(r"\b(actually|instead|rather|change|shift|reschedule|can.t make|cannot make|nahi|nahin)\b|नहीं", re.I)
 
 
+def has_explicit_year(text: str) -> bool:
+    return any(match["year"] for pattern in MONTH_DATES for match in pattern.finditer(text))
+
+
 def dates_in(text: str, today: date) -> list[date]:
+    text = text.casefold()
     matches: list[tuple[int, date]] = []
     for pattern, delta in [(r"day after tomorrow|parso[n]?|परसों", 2),
                            (r"tomorrow|tmrw|kal|कल", 1), (r"today|aaj|आज", 0)]:
@@ -60,10 +72,10 @@ def dates_in(text: str, today: date) -> list[date]:
     for m in re.finditer(r"\b(\d{1,2})(?:st|nd|rd|th|\s+(?:ko|tareekh|tarikh|तारीख)|(?=\s+(?:subah|shaam|dopahar)))\b", text):
         if not re.search(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+$", text[:m.start()]):
             matches.append((m.start(), today.replace(day=int(m[1]))))
-    for m in re.finditer(r"\b(\d{1,2})[- ]+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", text):
-        matches.append((m.start(), date(today.year, MONTHS.index(m[2]) + 1, int(m[1]))))
-    for m in re.finditer(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?\b", text):
-        matches.append((m.start(), date(today.year, MONTHS.index(m[1]) + 1, int(m[2]))))
+    for pattern in MONTH_DATES:
+        for m in pattern.finditer(text):
+            year = int(m["year"]) if m["year"] else today.year
+            matches.append((m.start(), date(year, MONTHS.index(m["month"]) + 1, int(m["day"]))))
     return [value for _, value in sorted(matches, key=lambda item: item[0])]
 
 
@@ -101,7 +113,7 @@ def reconcile_requested_date(thread: dict, data: dict) -> None:
     # A turn can mention today in background information and tomorrow in the actual request.
     # Prefer the single dated clause with appointment evidence. Keep alternatives together.
     clauses = re.split(r"[.!?।;]+", text)
-    scheduled = [clause for clause in clauses if (RELATIVE.search(clause) or WEEK_RANGE.search(clause))
+    scheduled = [clause for clause in clauses if (RELATIVE.search(clause) or WEEK_RANGE.search(clause) or has_explicit_year(clause))
                  and (windows_in(clause) or SERVICE.search(clause) or ACTION.search(clause))]
     if len(scheduled) == 1 and not re.search(r"\b(?:or|either|ya)\b|या ", text):
         text = scheduled[0]
@@ -109,7 +121,8 @@ def reconcile_requested_date(thread: dict, data: dict) -> None:
         if re.search(r"\b(?:pay|payment|invoice|office|deadline|trip|meeting|flight|back by)\b", text):
             return
     period = WEEK_RANGE.search(text)
-    if not period and not RELATIVE.search(text):
+    explicit_year = has_explicit_year(text)
+    if not period and not RELATIVE.search(text) and not explicit_year:
         return
     # Keep a previous appointment or an incidental deadline out of a replacement request.
     if period and not re.search(r"\b(or|either|ya)\b|या ", text[:period.start()]):
@@ -132,8 +145,12 @@ def reconcile_requested_date(thread: dict, data: dict) -> None:
         return
     day = days.pop().isoformat()
     if proposed and (proposed["date"] != day or (windows and proposed["window"] not in windows)):
+        # Correct a year-only model error when the customer supplied the full date and window.
+        # Booking still requires independent, grounded consent and all existing safety checks.
+        only_year_differs = explicit_year and proposed["date"][5:] == day[5:] and windows == {proposed["window"]}
         data["requested_slot"] = {"date": day, "window": next(iter(windows), proposed["window"])}
-        data["needs_human"] = True
+        if not only_year_differs:
+            data["needs_human"] = True
     elif (proposed is None and len(windows) == 1 and not data["needs_human"]
           and not WITHDRAW.search(text) and not INJECTION.search(text)):
         data["requested_slot"] = {"date": day, "window": windows.pop()}

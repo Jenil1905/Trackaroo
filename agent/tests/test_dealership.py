@@ -3,12 +3,14 @@ import json
 import os
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
 import httpx
 import pytest
 
 from agent.api import app
+from agent.booking import dates_in
 from agent.llm import AttemptUsage
 from agent.orchestration import ThreadUsage, process_thread
 from agent.tools import MockToolClient, ticket_key
@@ -43,7 +45,7 @@ class Extractor:
         self.projected = projected
 
     async def extract(self, conversation: str, usage: AttemptUsage) -> str:
-        assert json.loads(conversation)["now"].startswith("2027-")
+        assert "now" in json.loads(conversation)
         usage.record(11, 22, 33)
         return json.dumps(self.projected)
 
@@ -333,6 +335,58 @@ def test_manual_1_date_even_when_already_flagged_for_review(server):
                                requested_slot={"date": "2027-01-20", "window": "morning"})))
     assert result["requested_slot"] == {"date": "2027-01-15", "window": "morning"}
     assert result["booking"]["status"] == "awaiting_customer" and "/slot_availability" not in desk.reads
+
+
+@pytest.mark.parametrize(("phrase", "expected"), [
+    ("January 14, 2027", date(2027, 1, 14)),
+    ("Jan 14 2027", date(2027, 1, 14)),
+    ("14 January 2027", date(2027, 1, 14)),
+    ("February 29th, 2028", date(2028, 2, 29)),
+    ("January 14", date(2026, 1, 14)),
+    ("14 Jan", date(2026, 1, 14)),
+])
+def test_month_name_booking_year(phrase, expected):
+    assert dates_in(phrase, date(2026, 12, 9)) == [expected]
+
+
+@pytest.mark.parametrize(("phrase", "model_date", "consent", "booked"), [
+    ("January 14, 2027", "2026-01-14", "m1", True),
+    ("Jan 14 2027", "2027-01-14", "m1", True),
+    ("14 January 2027", "2026-01-14", "m1", True),
+    ("January 14, 2027", "2026-01-14", None, False),
+    ("January 14, 2027", "2026-01-15", "m1", False),
+])
+def test_explicit_year_booking_flow(server, phrase, model_date, consent, booked):
+    source = thread(message(f"Please book my service for {phrase} in the morning."))
+    source["now"] = source["messages"][0]["ts"] = "2026-12-09T10:00:00+05:30"
+    desk = Dealership(server)
+    initial = server.SLOTS["S0114M"]["booked"]
+    model_slot = {"date": model_date, "window": "morning"}
+    result = asyncio.run(desk.process(source, fields(requested_slot=model_slot, consent_message_id=consent)))
+
+    assert result["requested_slot"] == {"date": "2027-01-14", "window": "morning"}
+    assert result["booking"] == {
+        "status": "booked" if booked else "awaiting_customer",
+        "ticket_id": "T00001",
+        "slot_id": "S0114M" if booked else None,
+    }
+    assert server.SLOTS["S0114M"]["booked"] == initial + int(booked)
+    assert ("/slot_availability" in desk.reads) == booked
+    assert len(server.TICKETS) == 1
+
+
+@pytest.mark.parametrize("turns", [
+    ["I'm not ready to book service tomorrow morning."],
+    ["Please book service tomorrow morning.", "I'm not yet ready to confirm."],
+])
+def test_explicit_reluctance_blocks_model_consent(server, turns):
+    source = thread(*(message(turn, i) for i, turn in enumerate(turns, 1)))
+    desk = Dealership(server)
+    before = server.SLOTS["S0114M"]["booked"]
+    result = asyncio.run(desk.process(source, fields(consent_message_id="m1")))
+    assert result["booking"] == {"status": "awaiting_customer", "slot_id": None, "ticket_id": "T00001"}
+    assert "/slot_availability" not in desk.reads
+    assert server.SLOTS["S0114M"]["booked"] == before
 
 
 def test_non_scheduling_deadline_preserves_requested_appointment(server):
