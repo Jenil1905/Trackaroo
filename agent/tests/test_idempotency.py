@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from agent.tests.advisor_auth import credentials
 from agent.api import app
 from agent.advisor_store import AdvisorStore
 from agent.models import fingerprint
@@ -25,7 +26,7 @@ async def running(desk, provider):
     ) as transport:
         app.state.provider = provider
         app.state.tools = MockToolClient(transport)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent", auth=credentials()) as client:
             yield client
 
 

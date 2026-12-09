@@ -3,6 +3,8 @@
 Run after building the Compose images. Pass the agent and mock image names as positional arguments.
 """
 
+import base64
+import secrets
 import json
 import os
 import subprocess
@@ -53,6 +55,10 @@ uvicorn.run(api.app, host="0.0.0.0", port=8000, log_level="warning")
 """
 
 
+PASSWORD = secrets.token_urlsafe(32)
+AUTH = "Basic " + base64.b64encode(("check:" + PASSWORD).encode()).decode()
+
+
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
 
@@ -61,6 +67,8 @@ def http(base, path, payload=None):
     request = Request(base + path)
     if payload is not None:
         request = Request(base + path, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"})
+    if path == "/process" or path.startswith("/api/advisor/"):
+        request.add_header("Authorization", AUTH)
     try:
         response = urlopen(request, timeout=15)
     except HTTPError as exc:
@@ -91,7 +99,7 @@ def run(agent_image, mock_image):
 
         _, mock = start(mock_image, 8081, ["--network-alias","tools","-e","FAILURE_RATE=0",
                                            "-e","MIN_DELAY_MS=0","-e","MAX_DELAY_MS=0"])
-        options = ["--user", f"{os.getuid()}:{os.getgid()}", "--mount", f"type=bind,src={root},dst=/data",
+        options = ["-e", "ADVISOR_USERNAME=check", "-e", "ADVISOR_PASSWORD=" + PASSWORD, "--user", f"{os.getuid()}:{os.getgid()}", "--mount", f"type=bind,src={root},dst=/data",
                    "-e","MOCK_TOOLS_URL=http://tools:8081","-e","ADVISOR_DB_PATH=/data/desk.sqlite3",
                    "-e","ADVISOR_IMPORT_HISTORY=0"]
         owner, a = start(agent_image, 8000, options + ["-e","CRASH_TEST=1"], ["python","-B","-c",WORKER])
@@ -139,7 +147,16 @@ def run(agent_image, mock_image):
         assert remaining["remaining"] == original["remaining"] - 2
         print("Two containers: identical requests shared a result; in-flight conflicts returned 409.")
         print("Worker exited after mock commit. Peer recovered T00002 with one extraction and one reservation.")
-        print("Final totals: 2 logical threads, 2 model calls, 2 advisor records, 2 slots consumed.")
+        inquiry = {**source, "thread_id": "inquiry", "messages": [
+            {**source["messages"][0], "text": "Is it possible to book service tomorrow morning?"}]}
+        status, _, ticket = http(b, "/process", inquiry)
+        assert status == 200 and ticket["booking"] == {"status": "awaiting_customer", "slot_id": None,
+                                                        "ticket_id": "T00003"}
+        assert http(mock, slot_url)[2] == remaining
+        assert http(b, "/process", inquiry)[1]["X-Idempotent-Replay"] == "true"
+        assert len(http(b, "/api/advisor/requests")[2]) == 3
+        print("The availability question stayed pending even with a mistaken model consent label.")
+        print("Final totals: 3 logical threads, 3 advisor records, 2 slots consumed.")
 
 
 if __name__ == "__main__":

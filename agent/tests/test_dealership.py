@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent.tests.advisor_auth import credentials
 from agent.api import app
 from agent.booking import dates_in
 from agent.llm import AttemptUsage
@@ -254,7 +255,7 @@ def test_public_process_calls_real_mock(server, monkeypatch):
                                                                        base_url="http://tools") as tools):
             app.state.provider = Extractor(fields())
             app.state.tools = MockToolClient(tools)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent", auth=credentials()) as client:
                 response = await client.post("/process", json=thread())
                 assert response.status_code == 200
                 assert response.json()["booking"] == {"status": "booked", "slot_id": "S0114M", "ticket_id": "T00001"}
@@ -394,3 +395,31 @@ def test_non_scheduling_deadline_preserves_requested_appointment(server):
     result = asyncio.run(Dealership(server).process(source, fields(consent_message_id=None,
                                 requested_slot={"date": "2027-01-15", "window": "morning"})))
     assert result["requested_slot"] == {"date": "2027-01-15", "window": "morning"}
+
+
+@pytest.mark.parametrize(("turns", "expected"), [
+    (["Can I bring the Punch in aaj shaam?", "Today evening is available.",
+      "Kal shaam bring karti hu instead."], ("2027-01-14", "evening")),
+    (["Service on the 25th please.", "Sat sri akal ji! 25 Jan morning available hai.",
+      "haan theek hai"], ("2027-01-25", "morning")),
+    (["Can I get a service slot?", "Friday 15 Jan evening is available.",
+      "Aravind. Pls book it. Also do you sell accessories?"], ("2027-01-15", "evening")),
+    (["Punch ki service 20 ko hai, usko 21 kar do dopahar mein"], ("2027-01-21", "afternoon")),
+    (["Can I book a service slot tomorrow morning?"], None),
+    (["Is it possible to book service tomorrow morning?"], None),
+    (["Please tell me if I can book service tomorrow morning."], None),
+    (["Service kal subah available hai? Please book only after I confirm."], None),
+    (["Service ke liye kal subah slot milega?"], None),
+    (["Service tomorrow?", "Friday morning or afternoon available.", "Pls book it."], None),
+])
+def test_customer_authorization_for_archived_patterns(server, turns, expected):
+    source = thread(*(message(t, i, "dealer" if i == 2 else "customer") for i, t in enumerate(turns, 1)))
+    day, window = expected or ("2027-01-14", "morning")
+    desk = Dealership(server)
+    result = asyncio.run(desk.process(source, fields(requested_slot={"date": day, "window": window},
+                                                    consent_message_id=source["messages"][-1]["id"])))
+    if expected:
+        assert result["booking"]["status"] == "booked"
+        assert result["requested_slot"] == {"date": day, "window": window}
+    else:
+        assert result["booking"]["slot_id"] is None and "/slot_availability" not in desk.reads

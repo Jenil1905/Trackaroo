@@ -32,13 +32,14 @@ WITHDRAW = re.compile(
     r"\b(cancel|never\s?mind|hold off|not yet|don.t book|do not book|no longer|don.t want to book|do not want to book|"
     r"not (?:yet )?ready to (?:book|schedule|confirm)|"
     r"let me check|will confirm|just (?:asking|checking)|only (?:asking|checking)|"
-    r"availability only|mat (?:kar|book)|batat[ai] hu|baad mein|not sure|instead of booking|can.t (?:come|bring|do|make)|cannot (?:come|bring|make)|won.t be coming)\b"
+    r"only (?:after|if) (?:i|we) confirm|if (?:i|we) (?:can|could|may) book|availability only|mat (?:kar|book)|batat[ai] hu|baad mein|not sure|instead of booking|can.t (?:come|bring|do|make)|cannot (?:come|bring|make)|won.t be coming)\b"
     r"|बुक मत|रद्द|बाद में|अभी नहीं", re.I)
-INQUIRY = re.compile(r"\b(?:is|are|any|check|what.?s|what slots|do you have)\b.{0,60}\b(?:available|availability|slots?)\b", re.I)
+BOOK_OFFER = re.compile(r"(?:^|[.!?]\s*)(?:please|pls) book it\s*(?:[.!]|$)", re.I)
+INQUIRY = re.compile(r"\b(?:can|could|may) i (?:get|have|book|bring)\b|\bslot (?:mil sakta|milega)\b|स्लॉट मिल सकता|\b(?:is|are|any|check|what.?s|what slots|do you have)\b.{0,60}\b(?:available|availability|slots?)\b", re.I)
 SERVICE = re.compile(
     r"\b(service|serviced|servicing|appointment|inspection|slot|reschedule|pickup|pick up|"
     r"booking|book (?:me|it|for|tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
-    r"bring (?:it|the car|my car) in|dikhana)\b|सर्विस|बुकिंग|अलाइनमेंट", re.I)
+    r"bring (?:it|the car|my car) in|can i bring (?:my|the) [\w-]+ in|dikhana)\b|सर्विस|बुकिंग|अलाइनमेंट", re.I)
 CORRECTION = re.compile(r"\b(actually|instead|rather|change|shift|reschedule|can.t make|cannot make|nahi|nahin)\b|नहीं", re.I)
 
 
@@ -47,7 +48,7 @@ def has_explicit_year(text: str) -> bool:
 
 
 def dates_in(text: str, today: date) -> list[date]:
-    text = text.casefold()
+    text = re.sub(r"\bsat sri akal\b", "", text.casefold())
     matches: list[tuple[int, date]] = []
     for pattern, delta in [(r"day after tomorrow|parso[n]?|परसों", 2),
                            (r"tomorrow|tmrw|kal|कल", 1), (r"today|aaj|आज", 0)]:
@@ -72,6 +73,8 @@ def dates_in(text: str, today: date) -> list[date]:
     for m in re.finditer(r"\b(\d{1,2})(?:st|nd|rd|th|\s+(?:ko|tareekh|tarikh|तारीख)|(?=\s+(?:subah|shaam|dopahar)))\b", text):
         if not re.search(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+$", text[:m.start()]):
             matches.append((m.start(), today.replace(day=int(m[1]))))
+    for m in re.finditer(r"\b\d{1,2}\s+ko\b[^.!?।]*?\busko\s+(\d{1,2})\s+kar do\b", text):
+        matches.append((m.start(), today.replace(day=int(m[1]))))
     for pattern in MONTH_DATES:
         for m in pattern.finditer(text):
             year = int(m["year"]) if m["year"] else today.year
@@ -175,7 +178,12 @@ def consented_slot(thread: dict, consent_id: str | None) -> dict[str, str] | Non
         return None
     if INJECTION.search(text):
         return None
-    if WITHDRAW.search(text) or INQUIRY.search(text) or not (YES.search(text) or ACTION.search(text)):
+    if WITHDRAW.search(text) or INQUIRY.search(text):
+        return None
+    # A question cannot supply the action or the slot for a separate affirmative sentence.
+    # Keep affirmative sentences such as "Pls book it." before an unrelated question.
+    text = re.sub(r"(?:^|(?<=[.!?।]))[^.!?।]*\?", "", text).strip()
+    if not (YES.search(text) or ACTION.search(text)):
         return None
     prior_context = [m["text"].casefold() for m in messages[:i+1] if m["type"] != "forwarded"]
     if not any(SERVICE.search(turn) for turn in prior_context):
@@ -194,11 +202,14 @@ def consented_slot(thread: dict, consent_id: str | None) -> dict[str, str] | Non
         windows = windows_in(text)
         if not dates or not windows:
             # A short acceptance can adopt a single immediately preceding dealer offer.
-            if i and messages[i-1]["sender"] == "dealer" and YES.search(text):
+            if (i and messages[i-1]["sender"] == "dealer" and messages[i-1]["type"] != "forwarded"
+                    and (YES.search(text) or BOOK_OFFER.search(text))):
                 offer = messages[i-1]["text"].casefold()
                 if re.search(r"\b(full|closed|unavailable|cannot|no slots|not available)\b|बंद|फुल", offer):
                     return None
                 if not re.search(r"available|slot|shall (?:i|we)|how about|chalega|confirm|बुक|उपलब्ध|चलेगा", offer):
+                    return None
+                if re.search(r"\b(?:or|either|ya)\b|या ", offer):
                     return None
                 offered_dates, offered_windows = set(dates_in(offer, today)), set(windows_in(offer))
                 if len(offered_dates) == 1 and len(offered_windows) == 1:

@@ -1,31 +1,52 @@
 services:
   mock-tools:
     build: ./mock-tools
-    ports:
-      - "8081:8081"
+    networks: [dealership]
     environment:
-      FAILURE_RATE: "0.15"
-      MIN_DELAY_MS: "1000"
-      MAX_DELAY_MS: "3000"
-      # SEED: "42"   # reproducible failures
+      FAILURE_RATE: ${FAILURE_RATE:-0.15}
+      MIN_DELAY_MS: ${MIN_DELAY_MS:-1000}
+      MAX_DELAY_MS: ${MAX_DELAY_MS:-3000}
+      SEED: ${SEED:-}
+      MOCK_DB_PATH: /data/inventory.sqlite3
+    volumes:
+      - mock-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   agent:
     build:
       context: .
       dockerfile: agent/Dockerfile
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${AGENT_PORT:-8000}:8000"
+    networks: [default, dealership]
     environment:
-      MOCK_TOOLS_URL: ${MOCK_TOOLS_URL:-http://mock-tools:8081}
+      MOCK_TOOLS_URL: http://mock-tools:8081
       LLM_PROVIDER: ${LLM_PROVIDER:-}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
+      ADVISOR_USERNAME: ${ADVISOR_USERNAME:-}
+      ADVISOR_PASSWORD: ${ADVISOR_PASSWORD:-}
       ADVISOR_DB_PATH: /data/advisor.sqlite3
       ADVISOR_IMPORT_HISTORY: ${ADVISOR_IMPORT_HISTORY:-1}
     volumes:
       - advisor-data:/data
     depends_on:
-      - mock-tools
+      mock-tools:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+networks:
+  dealership:
+    internal: true
 
 volumes:
   advisor-data:
+  mock-data:

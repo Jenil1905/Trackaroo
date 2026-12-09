@@ -7,8 +7,8 @@ from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 
-from fastapi.testclient import TestClient
 
+from agent.tests.advisor_auth import authorized_client
 from agent.api import app
 from agent.advisor_store import AdvisorStore, ThreadConflict
 from agent.models import fingerprint, validate_thread, validate_ticket
@@ -24,7 +24,7 @@ def captured(tid):
 
 
 def test_empty_queue_and_validation():
-    with TestClient(app) as c:
+    with authorized_client(app) as c:
         assert c.get("/app").status_code == 200
         assert "Request queue" in c.get("/app").text
         assert c.get("/api/advisor/requests").json() == []
@@ -38,7 +38,7 @@ def test_empty_queue_and_validation():
 
 def test_archive_names_evidence_booking_and_chronology(monkeypatch):
     monkeypatch.setenv("ADVISOR_IMPORT_HISTORY", "1")
-    with TestClient(app) as c:
+    with authorized_client(app) as c:
         rows = c.get("/api/advisor/requests").json()
         assert len({r["thread_id"] for r in rows}) == len(rows) == 60
         assert len({r["id"] for r in rows}) == 60
@@ -57,7 +57,7 @@ def test_archive_names_evidence_booking_and_chronology(monkeypatch):
 
 def test_process_replays_and_workflow_survives_restart(offline_dealership):
     thread,_ = captured("D001")
-    with TestClient(app) as c:
+    with authorized_client(app) as c:
         assert c.post("/process", json=thread).status_code == 200
         row, = c.get("/api/advisor/requests").json()
         url = "/api/advisor/requests/"+str(row["id"])
@@ -67,7 +67,7 @@ def test_process_replays_and_workflow_survives_restart(offline_dealership):
             assert c.patch(url,json={"action":action,"version":row["version"]}).status_code == 409
             row = d.json()
         assert c.post("/process", json=thread).status_code == 200
-    with TestClient(app) as c:
+    with authorized_client(app) as c:
         row, = c.get("/api/advisor/requests").json()
         assert row["status"] == "resolved" and row["booking_reviewed"]
         assert c.get(url).json()["messages"] == thread["messages"]
@@ -95,7 +95,7 @@ def test_workspace_lifecycle_and_persisted_counts(monkeypatch):
     monkeypatch.setenv("ADVISOR_IMPORT_HISTORY", "1")
     endpoint = "/api/advisor/summary"
     params = {"workspace": "true", "bucket": "active"}
-    with TestClient(app) as client:
+    with authorized_client(app) as client:
         first = client.get(endpoint, params=params).json()
         row = next(r for r in first["requests"] if r["booking"]["status"] == "awaiting_customer")
         row_id = row["id"]
@@ -126,7 +126,7 @@ def test_workspace_lifecycle_and_persisted_counts(monkeypatch):
         assert counts["attention"] == snapshot["summary"]["attention"] - 1
         assert counts["opportunities"] == first["summary"]["opportunities"]
 
-    with TestClient(app) as client:
+    with authorized_client(app) as client:
         for bucket in ("resolved", "all"):
             snapshot = client.get(endpoint, params={**params, "bucket": bucket}).json()
             assert snapshot["detail"]["id"] == row_id and snapshot["detail"]["booking_reviewed"]
@@ -170,7 +170,7 @@ def test_final_result_cannot_be_replaced_even_with_same_fingerprint(tmp_path):
 
 def test_summary_matches_sqlite_tickets(monkeypatch):
     monkeypatch.setenv("ADVISOR_IMPORT_HISTORY", "1")
-    with TestClient(app) as client:
+    with authorized_client(app) as client:
         rows = client.get("/api/advisor/requests").json()
         for row, status in zip(rows, ("resolved", "resolved", "follow_up", "in_progress")):
             response = client.patch(f"/api/advisor/requests/{row['id']}",

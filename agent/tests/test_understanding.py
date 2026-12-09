@@ -6,8 +6,8 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
+from agent.tests.advisor_auth import authorized_client
 from agent.api import app
 from agent.extraction import RESPONSE_SCHEMA, SYSTEM_PROMPT, parse_extraction
 from agent.llm import AttemptUsage, Gemini, Groq, ProviderConfig, make_provider
@@ -97,7 +97,7 @@ def test_end_to_end_extraction(
     monkeypatch.setenv("LLM_MODEL", MODELS[provider])
     monkeypatch.setenv("LLM_API_KEY", "fake")
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    with TestClient(app) as client:
+    with authorized_client(app) as client:
         response = client.post("/process", json=thread)
     assert len(requests) == 1 and response.status_code == 200
     assert response.headers["X-LLM-Usage"] == "complete"
@@ -221,7 +221,7 @@ def test_headers_disclose_partial_usage(monkeypatch: pytest.MonkeyPatch, offline
         body["usageMetadata"] = {"promptTokenCount": 14}
         return httpx.Response(200, json=body, request=request)
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    with TestClient(app) as client:
+    with authorized_client(app) as client:
         response = client.post("/process", json=fixture("D001"))
     assert response.headers["X-LLM-Usage"] == "partial"
     assert response.json()["usage"] == {"llm_calls": 1, "prompt_tokens": 14, "completion_tokens": 0}

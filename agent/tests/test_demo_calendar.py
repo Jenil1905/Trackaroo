@@ -5,8 +5,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from fastapi.testclient import TestClient
 
+from agent.tests.advisor_auth import authorized_client
 from agent.api import app
 
 from agent.advisor_store import AdvisorStore, timestamp
@@ -63,7 +63,7 @@ def test_archive_overlay_only_matches_unmodified_imports(tmp_path):
 def test_fresh_manual_submission_keeps_supplied_clock(offline_dealership):
     source, _ = captured("D001")
     outgoing = fresh_thread(source, ZoneInfo("Asia/Kolkata"))
-    with TestClient(app) as client:
+    with authorized_client(app) as client:
         response = client.post("/process", json=outgoing)
         assert response.status_code == 200 and response.json()["thread_id"] == outgoing["thread_id"]
         row, = client.get("/api/advisor/requests").json()

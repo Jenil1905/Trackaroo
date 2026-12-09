@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+from .access import AdvisorAccess
 from .advisor import ASSETS, router as advisor_router
 from .advisor_store import AdvisorStore, LegacyTicketUnconfirmed, ThreadConflict
 from .config import Settings
@@ -35,6 +36,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Trackaroo Service Desk Agent", lifespan=lifespan)
+app.add_middleware(AdvisorAccess)
 app.include_router(advisor_router)
 app.mount("/app/assets", StaticFiles(directory=ASSETS), name="advisor-assets")
 

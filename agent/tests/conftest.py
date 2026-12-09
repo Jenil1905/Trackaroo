@@ -19,6 +19,9 @@ def offline_dealership(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def isolated_advisor_db(monkeypatch, tmp_path):
+    from secrets import token_urlsafe
+    monkeypatch.setenv("ADVISOR_USERNAME", "test-advisor")
+    monkeypatch.setenv("ADVISOR_PASSWORD", token_urlsafe(32))
     monkeypatch.setenv("ADVISOR_DB_PATH", str(tmp_path / "advisor.sqlite3"))
     monkeypatch.setenv("ADVISOR_IMPORT_HISTORY", "0")
 

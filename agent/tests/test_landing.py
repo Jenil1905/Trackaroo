@@ -2,8 +2,8 @@
 
 from html.parser import HTMLParser
 
-from fastapi.testclient import TestClient
 
+from agent.tests.advisor_auth import authorized_client
 from agent.api import app
 
 
@@ -27,7 +27,7 @@ class PageLinks(HTMLParser):
 
 
 def test_product_page_links_and_static_assets():
-    with TestClient(app) as client:
+    with authorized_client(app) as client:
         page = client.get("/")
         assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
         assert client.get("/favicon.ico").headers["content-type"] == "image/svg+xml"

@@ -1,5 +1,7 @@
 """Run from the repo root after building trackaroo12-check-agent. Uses a fresh bind mount."""
 
+import base64
+import secrets
 import json
 import os
 import subprocess
@@ -7,6 +9,10 @@ import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
+
+
+PASSWORD = secrets.token_urlsafe(32)
+AUTH = "Basic " + base64.b64encode(("check:" + PASSWORD).encode()).decode()
 
 
 def docker(*args: str) -> str:
@@ -17,10 +23,11 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="trackaroo-restart-") as directory:
         container = docker(
             "run", "-d", "--pull=never", "--publish", "127.0.0.1::8000",
+            "-e", "ADVISOR_USERNAME=check", "-e", "ADVISOR_PASSWORD=" + PASSWORD,
             "--user", f"{os.getuid()}:{os.getgid()}",
             "--mount", f"type=bind,src={directory},dst=/data",
             "-e", "ADVISOR_DB_PATH=/data/advisor.sqlite3", "-e", "ADVISOR_IMPORT_HISTORY=1",
-            "trackaroo12-check-agent",
+            os.getenv("AGENT_IMAGE", "trackaroo12-check-agent"),
         )
         try:
             def ready() -> str:
@@ -41,12 +48,13 @@ def main() -> None:
                 if payload:
                     request = Request(base + path, method="PATCH", data=json.dumps(payload).encode(),
                                       headers={"Content-Type": "application/json"})
+                request.add_header("Authorization", AUTH)
                 with urlopen(request, timeout=5) as response:
                     return json.load(response)
 
             def pages() -> None:
                 for path, marker in [("/", b"/app"), ("/app", b"Request queue")]:
-                    with urlopen(base + path, timeout=5) as response:
+                    with urlopen(Request(base + path, headers={"Authorization": AUTH}), timeout=5) as response:
                         assert response.status == 200 and marker in response.read()
 
             pages()

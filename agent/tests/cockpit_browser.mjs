@@ -1,8 +1,9 @@
 // From the repository root: node agent/tests/cockpit_browser.mjs
 // Uses Node 22+, local Chrome, and the project's Python environment.
+import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -27,6 +28,14 @@ async function wait(check, description) {
 }
 async function main() {
   const env = { ...process.env, ADVISOR_DB_PATH: join(dir, "desk.sqlite3"), ADVISOR_IMPORT_HISTORY: "1" };
+  const capture = process.argv.includes("--capture-previews");
+  if (capture) {
+    env.ADVISOR_IMPORT_HISTORY = "0";
+    execFileSync(".venv/bin/python", ["-B", "-m", "demo.preview_data", env.ADVISOR_DB_PATH]);
+  }
+  env.ADVISOR_USERNAME = "browser-check";
+  env.ADVISOR_PASSWORD = randomBytes(32).toString("hex");
+  const authorization = "Basic " + Buffer.from(env.ADVISOR_USERNAME + ":" + env.ADVISOR_PASSWORD).toString("base64");
   for (const key of [
     "LLM_PROVIDER",
     "LLM_API_KEY",
@@ -141,7 +150,7 @@ async function main() {
         ",{bubbles:true}));})()",
     );
   const read = (path) =>
-    fetch(base + path).then((r) => {
+    fetch(base + path, { headers: { authorization } }).then((r) => {
       assert.equal(r.status, 200);
       return r.json();
     });
@@ -162,7 +171,15 @@ async function main() {
     const counters = await js(
       "Object.fromEntries([...document.querySelectorAll('nav [data-count]')].map(n=>[n.dataset.count,Number(n.textContent)]))",
     );
-    for (const key of ["active", "completed", "attention", "total", "awaiting", "opportunities"])
+    const capture = process.argv.includes("--capture-previews");
+  if (capture) {
+    env.ADVISOR_IMPORT_HISTORY = "0";
+    execFileSync(".venv/bin/python", ["-B", "-m", "demo.preview_data", env.ADVISOR_DB_PATH]);
+  }
+  env.ADVISOR_USERNAME = "browser-check";
+  env.ADVISOR_PASSWORD = randomBytes(32).toString("hex");
+  const authorization = "Basic " + Buffer.from(env.ADVISOR_USERNAME + ":" + env.ADVISOR_PASSWORD).toString("base64");
+  for (const key of ["active", "completed", "attention", "total", "awaiting", "opportunities"])
       assert.equal(counters[key], summary[key]);
     assert.equal(
       await js("Number(document.querySelector('#list-count').textContent)"),
@@ -185,10 +202,38 @@ async function main() {
     await metrics();
   }
   for (const domain of ["Page", "Runtime", "Network", "Log"]) await cdp(domain + ".enable");
+  await cdp("Network.setExtraHTTPHeaders", { headers: { Authorization: authorization } });
   await cdp("Page.navigate", { url: base + "/" });
   await until("document.querySelector('a[href=\"/app\"]') && document.readyState==='complete'");
+  for (const width of [320, 390, 768, 1440]) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    assert.ok(await js("document.documentElement.scrollWidth<=innerWidth"));
+    await click('label[for="shot-sales"]');
+    await until("document.querySelector('.gallery-frame.sales img').naturalWidth > 0");
+    await click('label[for="shot-queue"]');
+    await until("document.querySelector('.gallery-frame.queue img').naturalWidth > 0");
+    assert.ok(await js("Array.from(document.links).filter(a=>a.hash).every(a=>document.getElementById(a.hash.slice(1)))"));
+  }
   await click('a[href="/app"]');
   await until("document.querySelector('.row.current') && !document.querySelector('#detail').inert");
+  if (capture) {
+    const save = async (name) => {
+      await js("document.fonts.ready.then(()=>true)");
+      const screen = await cdp("Page.captureScreenshot", { format: "webp", quality: 88 });
+      await writeFile("agent/landing/" + name + ".webp", Buffer.from(screen.data, "base64"));
+    };
+    await select((await rows()).find(r => r.thread_id === "PREVIEW-1"));
+    await click('[data-tab="booking"]');
+    await until("document.querySelector('.attentionbox') && document.querySelector('[data-action=review_booking]')");
+    await save("queue");
+    await click('[data-view="sales"]');
+    await done();
+    await until("document.querySelector('blockquote')?.textContent.includes('exchange')");
+    await save("sales");
+    assert.deepEqual(unexpected, []);
+    console.log("Captured both cockpit views from the isolated synthetic database at 1440 × 900.");
+    return;
+  }
   for (const [width, height] of [
     [1440, 900],
     [768, 1024],
@@ -327,7 +372,7 @@ async function main() {
   const stale = await read(url);
   const concurrent = await fetch(base + url, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", authorization },
     body: JSON.stringify({ action: "follow_up", version: stale.version }),
   });
   assert.equal(concurrent.status, 200);

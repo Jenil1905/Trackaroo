@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
 from agent import api, submissions
+from agent.tests.advisor_auth import authorized_client
 from agent.dealership import TicketPlan
 from agent.config import Settings
 from agent.models import InvalidTicket, validate_ticket
@@ -28,7 +29,7 @@ def thread() -> dict[str, Any]:
 def client(monkeypatch: pytest.MonkeyPatch, offline_dealership):
     for name in ("LLM_PROVIDER", "LLM_MODEL", "LLM_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    with TestClient(api.app) as test_client:
+    with authorized_client(api.app) as test_client:
         yield test_client
 
 
