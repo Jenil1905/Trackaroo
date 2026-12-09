@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .advisor_workspace import REQUEST_LABELS, QueueView, filtered, summary
 from .models import validate_thread, validate_ticket
 
 
@@ -82,10 +83,14 @@ class AdvisorStore:
         if historical:
             query += "DO NOTHING"
         else:
-            query += """DO UPDATE SET thread=excluded.thread, ticket=excluded.ticket,
+            # Compare named values so older JSON key order cannot invalidate a review.
+            paths = "', '".join((
+                "$.booking.status", "$.booking.slot_id", "$.booking.ticket_id", "$.requested_slot.date",
+                "$.requested_slot.window", "$.customer_id", "$.vehicle.model", "$.vehicle.reg_number",
+            ))
+            query += f"""DO UPDATE SET thread=excluded.thread, ticket=excluded.ticket,
                        overview=excluded.overview, activity=excluded.activity, version=requests.version+1,
-                       reviewed=CASE WHEN json_extract(requests.ticket,'$.booking') IS json_extract(excluded.ticket,'$.booking')
-                                  AND json_extract(requests.ticket,'$.requested_slot') IS json_extract(excluded.ticket,'$.requested_slot')
+                       reviewed=CASE WHEN json_extract(requests.ticket, '{paths}') = json_extract(excluded.ticket, '{paths}')
                                   THEN requests.reviewed ELSE 0 END
                        WHERE excluded.activity >= requests.activity"""
         db.execute(query, (thread["thread_id"], json.dumps(thread), json.dumps(ticket, sort_keys=True),
@@ -99,25 +104,50 @@ class AdvisorStore:
     def row(record: sqlite3.Row) -> dict:
         row = {**json.loads(record["overview"]), "id": record["id"], "status": record["status"],
                "version": record["version"], "booking_reviewed": bool(record["reviewed"])}
+        row["request_label"] = REQUEST_LABELS.get(row["request_type"], row["request_type"])
+        row["issue_label"] = "Other repair" if row["issue"] == "other" else REQUEST_LABELS.get(row["issue"], row["issue"])
+        row["subject"] = row["request_label"]
+        if row["issue"] not in ("none", "other"):
+            row["subject"] = f"{row['issue_label']} · {row['request_label']}"
         row["attention"] = needs_attention(row)
         return row
 
+    def _rows(self, db: sqlite3.Connection) -> list[dict]:
+        return [self.row(r) for r in db.execute(
+            "SELECT id,status,version,reviewed,overview FROM requests ORDER BY activity DESC,id DESC"
+        )]
+
     def rows(self) -> list[dict]:
         with closing(self.connect()) as db:
-            return [self.row(r) for r in db.execute(
-                "SELECT id,status,version,reviewed,overview FROM requests ORDER BY activity DESC,id DESC"
-            )]
+            return self._rows(db)
+
+    def _detail(self, db: sqlite3.Connection, request_id: int) -> dict | None:
+        record = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
+        if record is None:
+            return None
+        thread, ticket = json.loads(record["thread"]), json.loads(record["ticket"])
+        return {**self.row(record), "messages": sorted(thread["messages"], key=lambda m: timestamp(m["ts"])),
+                "evidence": ticket["sales_lead"]["evidence"]}
 
     def detail(self, request_id: int) -> dict | None:
         with closing(self.connect()) as db:
-            record = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
-            if record is None:
-                return None
-            thread, ticket = json.loads(record["thread"]), json.loads(record["ticket"])
-            return {**self.row(record), "messages": sorted(thread["messages"], key=lambda m: timestamp(m["ts"])),
-                    "evidence": ticket["sales_lead"]["evidence"]}
+            return self._detail(db, request_id)
 
-    def update(self, request_id: int, version: int, status: str | None) -> str:
+    def _workspace(self, db: sqlite3.Connection, view: QueueView) -> dict:
+        rows = self._rows(db)
+        visible = filtered(rows, view)
+        selected = next((r for r in visible if r["id"] == view.selected_id), None)
+        if selected is None and visible:
+            selected = visible[0]
+        return {"summary": summary(rows), "requests": visible, "matched": len(visible),
+                "detail": self._detail(db, selected["id"]) if selected else None}
+
+    def workspace(self, view: QueueView) -> dict:
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN")
+            return self._workspace(db, view)
+
+    def update(self, request_id: int, version: int, status: str | None, view: QueueView | None = None) -> dict | str:
         with closing(self.connect()) as db, db:
             if status is None:
                 changed = db.execute("UPDATE requests SET reviewed=1,version=version+1 WHERE id=? AND version=?",
@@ -126,6 +156,7 @@ class AdvisorStore:
                 changed = db.execute("UPDATE requests SET status=?,version=version+1 WHERE id=? AND version=?",
                                      (status, request_id, version))
             if changed.rowcount:
-                return "saved"
+                # The context commits before this response can leave the route.
+                return self._workspace(db, view) if view else self._detail(db, request_id)
             exists = db.execute("SELECT 1 FROM requests WHERE id=?", (request_id,)).fetchone()
             return "conflict" if exists else "missing"

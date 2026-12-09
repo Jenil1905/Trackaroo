@@ -63,10 +63,10 @@ The stack uses Python 3.12, FastAPI/Uvicorn, HTTPX, JSON Schema and SQLite. Both
 |---|---|
 | `GET /health` | Returns `{"status":"ok"}`. |
 | `POST /process` | Accepts one thread and returns one schema-validated ticket. Usage counts are per submission. The `X-LLM-Usage` header is `complete` or `partial`. |
-| `GET /api/advisor/summary` | Queue counts and dealership names. |
+| `GET /api/advisor/summary` | Queue counts and dealership names. With `workspace=true`, includes the filtered list, matched count and selected detail in the same database snapshot. |
 | `GET /api/advisor/requests` | Request summaries, newest message activity first. |
 | `GET /api/advisor/requests/{id}` | Request details, chronological messages and sales evidence. Use the numeric advisor ID from the list. |
-| `PATCH /api/advisor/requests/{id}` | Send an `action` and the current integer `version`. Actions are `new`, `in_progress`, `follow_up`, `resolved` and `review_booking`. Returns the updated detail. |
+| `PATCH /api/advisor/requests/{id}` | Send an `action` and the current integer `version`. Actions are `new`, `in_progress`, `follow_up`, `resolved` and `review_booking`. Returns the updated detail, or the updated workspace when `workspace=true`. A stale version returns HTTP 409. |
 
 A processing request includes `thread_id`, `dealership`, `now` and `messages`. Malformed JSON returns 400, an unsupported media type returns 415, and an invalid thread returns 422. Advisor edits return 404 for a missing request and 409 for a stale version. [Thread schema](schema/thread.schema.json) · [Ticket schema](schema/ticket.schema.json)
 

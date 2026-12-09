@@ -12,27 +12,8 @@ const labels = {
   sales: "Sales opportunities",
   new: "New",
   in_progress: "In progress",
-  follow_up: "Human follow-up",
+  follow_up: "Follow-up",
   resolved: "Completed",
-  service_booking: "Service appointment",
-  reschedule: "Change an appointment",
-  cancel: "Cancel an appointment",
-  pickup_drop: "Pickup or drop-off",
-  complaint: "Service complaint",
-  insurance_renewal: "Insurance renewal",
-  payment_query: "Payment question",
-  status_query: "Service update",
-  other: "General enquiry",
-  periodic_service: "Routine service",
-  brakes: "Brakes",
-  ac: "Air conditioning",
-  engine: "Engine",
-  electrical: "Electrical",
-  battery: "Battery",
-  tyres: "Tyres & alignment",
-  body_paint: "Body & paint",
-  noise_vibration: "Noise or vibration",
-  none: "No repair reported",
   booked: "Booked",
   awaiting_customer: "Awaiting booking",
   not_needed: "No booking needed",
@@ -49,7 +30,7 @@ const labels = {
 const descriptions = {
   queue: "Customer conversations, bookings and follow-ups.",
   attention: "Requests that need a service advisor to step in.",
-  sales: "Buying enquiries and the customer’s own words.",
+  sales: "Buying enquiries across active and completed requests.",
 };
 const dateFormat = (value, options) =>
   new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", ...options }).format(new Date(value));
@@ -60,10 +41,6 @@ const text = (key) => labels[key] || key;
 const displayName = (r) => r.name || r.phone || "Unidentified customer";
 const vehicle = (r) =>
   [r.vehicle.model, r.vehicle.reg_number].filter(Boolean).join(" · ") || "Vehicle unconfirmed";
-const requestTitle = (r) =>
-  r.issue === "none" || r.issue === "other"
-    ? text(r.request_type)
-    : text(r.issue) + " · " + text(r.request_type);
 const badge = (content, tone = "muted", dot = false) =>
   '<span class="badge ' + tone + '">' + (dot ? "<i></i>" : "") + escape(content) + "</span>";
 const urgency = (r) =>
@@ -79,20 +56,48 @@ const avatar = (r, large = false) => {
     .toUpperCase();
   return '<span class="avatar av' + (r.id % 5) + (large ? " large" : "") + '">' + escape(letters) + "</span>";
 };
+const options = {
+  queue: [
+    ["active", "Active requests"],
+    ["all", "All requests"],
+    ["new", "New"],
+    ["in_progress", "In progress"],
+    ["follow_up", "Follow-up"],
+    ["awaiting", "Awaiting booking"],
+    ["attention", "Needs attention"],
+    ["resolved", "Completed"],
+  ],
+  attention: [
+    ["all", "All needing attention"],
+    ["new", "New"],
+    ["in_progress", "In progress"],
+    ["follow_up", "Follow-up"],
+  ],
+  sales: [
+    ["all", "All opportunities"],
+    ...["new_car", "exchange", "accessories", "extended_warranty"].map((key) => [key, text(key)]),
+  ],
+};
+const locationParams = new URLSearchParams(location.search);
+const initialView = Object.hasOwn(options, locationParams.get("view")) ? locationParams.get("view") : "queue";
+const initialFilter =
+  options[initialView].find(([key]) => key === locationParams.get("filter"))?.[0] ||
+  (initialView === "queue" && locationParams.has("request") ? "all" : options[initialView][0][0]);
 const state = {
   rows: [],
+  matched: 0,
   summary: null,
-  view: "queue",
-  filter: "all",
-  term: "",
-  id: null,
   detail: null,
-  tab: "conversation",
+  id: null,
   saving: false,
+  loading: false,
+  view: initialView,
+  filter: initialFilter,
+  term: locationParams.get("q") || "",
+  tab: locationParams.get("tab") || (initialView === "sales" ? "opportunity" : "conversation"),
 };
-const initialId = Number(new URLSearchParams(location.search).get("request"));
-let listRun = 0,
-  detailRun = 0;
+let confirmedNavigation = null;
+let pendingRead = null;
 document.querySelectorAll("[data-icon]").forEach((el) => {
   el.innerHTML = icon(el.dataset.icon);
 });
@@ -115,7 +120,9 @@ async function api(path, options) {
   const response = await fetch("/api/advisor/" + path, {
     cache: "no-store",
     ...options,
-    signal: AbortSignal.timeout(15000),
+    signal: options?.signal
+      ? AbortSignal.any([options.signal, AbortSignal.timeout(15000)])
+      : AbortSignal.timeout(15000),
   });
   if (!response.ok) {
     const err = new Error("Request failed");
@@ -127,7 +134,8 @@ async function api(path, options) {
 function renderOverview() {
   const s = state.summary;
   const cards = [
-    ["total", "All requests", "inbox", "sage", "queue", "all"],
+    ["active", "Active requests", "inbox", "sage", "queue", "active"],
+    ["completed", "Completed", "circlecheck", "sage", "queue", "resolved"],
     ["attention", "Needs attention", "flag", "coral", "attention", "all"],
     ["awaiting", "Awaiting booking", "calendar", "sand", "queue", "awaiting"],
     ["opportunities", "Sales opportunities", "spark", "lavender", "sales", "all"],
@@ -168,78 +176,24 @@ function setControls() {
     attention: "Follow-up queue",
     sales: "Opportunities",
   }[state.view];
-  const options =
-    state.view === "sales"
-      ? [
-          ["all", "All opportunities"],
-          ...["new_car", "exchange", "accessories", "extended_warranty"].map((v) => [v, text(v)]),
-        ]
-      : state.view === "attention"
-        ? [
-            ["all", "All needing attention"],
-            ["new", "New"],
-            ["follow_up", "Human follow-up"],
-            ["in_progress", "In progress"],
-          ]
-        : [
-            ["all", "All requests"],
-            ["new", "New"],
-            ["awaiting", "Awaiting booking"],
-            ["attention", "Needs attention"],
-            ["resolved", "Completed"],
-          ];
-  $("filter").innerHTML = options
-    .map(([key, label]) => '<option value="' + key + '">' + label + "</option>")
+  $("filter").innerHTML = options[state.view]
+    .map(([key, label]) => {
+      const metric = { all: "total", resolved: "completed" }[key] || key;
+      const count = state.summary && state.view === "queue" ? " (" + state.summary[metric] + ")" : "";
+      return '<option value="' + key + '">' + label + count + "</option>";
+    })
     .join("");
   $("filter").value = state.filter;
+  $("search").value = state.term;
 }
-function visibleRows() {
-  const q = state.term.trim().toLocaleLowerCase();
-  const compact = q.replace(/[\s()-]/g, "");
-  return state.rows.filter((r) => {
-    if (
-      state.view === "sales" &&
-      (r.opportunity === "none" || (state.filter !== "all" && state.filter !== r.opportunity))
-    )
-      return false;
-    if (state.view === "attention" && !r.attention) return false;
-    if (state.view !== "sales") {
-      if (state.filter === "attention" && !r.attention) return false;
-      if (
-        state.filter === "awaiting" &&
-        (r.booking.status !== "awaiting_customer" || r.status === "resolved")
-      )
-        return false;
-      if (["new", "resolved", "follow_up", "in_progress"].includes(state.filter) && r.status !== state.filter)
-        return false;
-    }
-    return (
-      !q ||
-      [
-        r.name,
-        r.phone,
-        r.vehicle.model,
-        r.vehicle.reg_number,
-        r.thread_id,
-        r.booking.ticket_id,
-        requestTitle(r),
-      ]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(q) ||
-      Boolean(
-        compact &&
-        [r.vehicle.reg_number, r.phone].some(
-          (v) =>
-            v &&
-            v
-              .toLowerCase()
-              .replace(/[\s()-]/g, "")
-              .includes(compact),
-        ),
-      )
-    );
-  });
+function reviewLabel(row) {
+  return row.booking_reviewed ? "Booking reviewed" : "Booking not reviewed";
+}
+function bookingBadges(row) {
+  return (
+    badge(text(row.booking.status), row.booking.status === "booked" ? "mint" : "outline") +
+    badge(reviewLabel(row), row.booking_reviewed ? "mint" : "outline")
+  );
 }
 function listRow(r) {
   const isCurrent = r.id === state.id;
@@ -265,10 +219,11 @@ function listRow(r) {
     time(r.last_activity) +
     "</small></time></span>" +
     '<span class="subject">' +
-    escape(state.view === "sales" ? text(r.opportunity) : requestTitle(r)) +
+    escape(state.view === "sales" ? text(r.opportunity) : r.subject) +
     '</span><span class="rowfoot">' +
     urgency(r) +
-    badge(text(r.booking.status), r.booking.status === "booked" ? "mint" : "outline") +
+    badge(text(r.status), "outline") +
+    bookingBadges(r) +
     (r.attention
       ? '<span class="attentionmark" title="Needs attention" aria-label="Needs attention">' +
         icon("flag") +
@@ -278,104 +233,105 @@ function listRow(r) {
   );
 }
 function renderList(rows) {
-  $("list-count").textContent = rows.length;
+  $("list-count").textContent = state.matched;
   $("requests").innerHTML = rows.length
     ? rows.map(listRow).join("")
     : empty(
-        state.rows.length ? "No matching requests" : "Your queue is clear",
-        state.rows.length ? "Try another filter or search." : "Processed customer requests will appear here.",
+        state.summary?.total ? "No matching requests" : "Your queue is clear",
+        state.summary?.total
+          ? "Try another filter or search."
+          : "Processed customer requests will appear here.",
       );
 }
-function selection(rows, preferred) {
-  const id = rows.some((r) => r.id === preferred) ? preferred : rows[0]?.id;
-  renderList(rows);
-  if (id !== state.id || !state.detail) select(id);
-}
-function viewPage(view, filter = "all") {
-  notify("");
-  state.view = view;
-  state.filter = filter;
-  state.term = "";
-  $("search").value = "";
-  state.tab = view === "sales" ? "opportunity" : "conversation";
-  setControls();
-  selection(visibleRows(), null);
-  if (state.detail) renderDetail();
-}
-async function refresh(prefer = state.id) {
-  const run = ++listRun;
-  $("refresh").disabled = true;
-  notify("");
-  try {
-    const [summary, rows] = await Promise.all([api("summary"), api("requests")]);
-    if (run !== listRun) return;
-    state.summary = summary;
-    state.rows = rows;
-    renderOverview();
-    setControls();
-    const visible = visibleRows();
-    await select(visible.some((r) => r.id === prefer) ? prefer : visible[0]?.id);
-  } catch {
-    if (run !== listRun) return;
-    ++detailRun;
-    state.detail = null;
-    state.rows = [];
-    state.summary = null;
-    state.id = null;
-    renderOverview();
-    $("list-count").textContent = "—";
-    $("requests").innerHTML = empty("Requests could not load", "Use Refresh to try again.", "alert");
-    $("detail").innerHTML = empty("Conversation unavailable", "Refresh the request queue.", "chat");
-    notify("Could not reach the service desk. Refresh to try again.", true);
-  } finally {
-    if (run === listRun) {
-      $("refresh").disabled = false;
-      $("detail").setAttribute("aria-busy", "false");
-    }
-  }
-}
-async function select(id) {
-  if (id !== state.id) notify("");
-  const run = ++detailRun;
-  state.id = id ?? null;
-  state.detail = null;
-  renderList(visibleRows());
+function rememberNavigation() {
+  const { view, filter, term, tab, id } = state;
+  confirmedNavigation = { view, filter, term, tab, id };
   const url = new URL(location.href);
-  if (id) url.searchParams.set("request", id);
-  else url.searchParams.delete("request");
+  for (const [key, value] of Object.entries({ view, filter, q: term, tab, request: id })) {
+    if (value) url.searchParams.set(key, value);
+    else url.searchParams.delete(key);
+  }
   history.replaceState({}, "", url);
-  if (!id) {
+}
+function workspaceParams(id) {
+  const params = new URLSearchParams({ workspace: "true", view: state.view, bucket: state.filter });
+  if (state.term) params.set("q", state.term);
+  if (id) params.set("selected_id", id);
+  return params;
+}
+function renderWorkspace() {
+  renderOverview();
+  setControls();
+  renderList(state.rows);
+  if (state.detail) renderDetail();
+  else
     $("detail").innerHTML = empty(
       "No request selected",
       "Choose a customer request to see its conversation.",
       "chat",
     );
-    return;
-  }
-  $("detail").setAttribute("aria-busy", "true");
-  $("detail").innerHTML = empty("Opening request…", "Loading the conversation and service details.", "chat");
+}
+function apply(snapshot, preferred) {
+  state.summary = snapshot.summary;
+  state.rows = snapshot.requests;
+  state.matched = snapshot.matched;
+  state.detail = snapshot.detail;
+  state.id = snapshot.detail?.id ?? null;
+  if (preferred && preferred !== state.id)
+    state.tab = state.view === "sales" ? "opportunity" : "conversation";
+  renderWorkspace();
+  rememberNavigation();
+}
+function busyControls() {
+  // Keep pending writes attached to the visible customer. During reads, filters and search can supersede them.
+  const busy = state.loading || state.saving;
+  $("metrics").setAttribute("aria-busy", String(busy));
+  $("refresh").disabled = busy;
+  $("detail").inert = busy;
+  $("detail").setAttribute("aria-busy", String(busy));
+  $("requests").inert = state.saving;
+  $("requests").setAttribute("aria-busy", String(busy));
+  for (const el of document.querySelectorAll("nav, #metrics, .listtools")) el.inert = state.saving;
+}
+async function refresh(preferred = state.id) {
+  if (state.saving) return;
+  pendingRead?.abort();
+  const controller = new AbortController();
+  pendingRead = controller;
+  state.loading = true;
+  busyControls();
+  notify("");
   try {
-    const d = await api("requests/" + id);
-    if (run !== detailRun) return;
-    state.detail = d;
-    renderDetail();
-    if (state.tab === "conversation") {
-      const latest = $("detail").querySelector(".message:has(.latest)");
-      const pane = $("detail").querySelector(".detailcontent");
-      if (latest && latest.getBoundingClientRect().bottom > pane.getBoundingClientRect().bottom) {
-        pane.scrollTop += latest.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom + 12;
-      }
-    }
+    const snapshot = await api("summary?" + workspaceParams(preferred), { signal: controller.signal });
+    if (controller !== pendingRead) return;
+    apply(snapshot, preferred);
   } catch {
-    if (run === detailRun)
-      $("detail").innerHTML = empty(
-        "Could not open this request",
-        "Select it again or refresh the queue.",
-        "alert",
-      );
+    if (controller !== pendingRead) return;
+    if (confirmedNavigation) {
+      Object.assign(state, confirmedNavigation);
+      renderWorkspace();
+      notify("Could not load the latest requests. Showing your last loaded view. Try again.", true);
+    } else {
+      $("list-count").textContent = "—";
+      $("requests").innerHTML = empty("Requests could not load", "Use Refresh to try again.", "alert");
+      $("detail").innerHTML = empty("Conversation unavailable", "Refresh the request queue.", "chat");
+      notify("Could not reach the service desk. Refresh to try again.", true);
+    }
   } finally {
-    if (run === detailRun) $("detail").setAttribute("aria-busy", "false");
+    if (controller === pendingRead) {
+      state.loading = false;
+      pendingRead = null;
+      busyControls();
+    }
   }
+}
+function viewPage(view, filter = options[view][0][0]) {
+  state.view = view;
+  state.filter = filter;
+  state.term = "";
+  state.tab = view === "sales" ? "opportunity" : "conversation";
+  setControls();
+  refresh(null);
 }
 function attentionText(r) {
   const reasons = [];
@@ -448,10 +404,12 @@ function details(r) {
     ]) +
     "<h3>Request details</h3>" +
     facts([
-      ["Request", text(r.request_type)],
-      ["Reported issue", r.issue === "other" ? "Other repair" : text(r.issue)],
+      ["Request", r.request_label],
+      ["Reported issue", r.issue_label],
       ["Priority", text(r.urgency)],
       ["Handling status", text(r.status)],
+      ["Booking status", text(r.booking.status)],
+      ["Booking review", reviewLabel(r)],
       ["Ticket status", r.booking.ticket_id ? "Created" : "Creation unconfirmed"],
       ["Ticket reference", r.booking.ticket_id || "Ticket unconfirmed"],
     ]) +
@@ -463,6 +421,7 @@ function booking(r) {
     '<div class="tabbody"><h3>Booking information</h3>' +
     facts([
       ["Booking status", text(r.booking.status)],
+      ["Booking review", reviewLabel(r)],
       [
         "Requested date",
         r.requested_slot ? longDay(r.requested_slot.date + "T12:00:00+05:30") : "No confirmed request",
@@ -513,8 +472,9 @@ function renderDetail() {
     '<div class="summaryline">' +
     urgency(r) +
     badge(text(r.status), "outline") +
+    bookingBadges(r) +
     "<span>" +
-    escape(requestTitle(r)) +
+    escape(r.subject) +
     "</span></div>" +
     (reason && r.status !== "resolved"
       ? '<div class="attentionbox">' +
@@ -558,64 +518,80 @@ function renderDetail() {
         icon("hand") +
         'Assign follow-up</button><button class="btn primary" data-action="resolved">' +
         icon("check") +
-        "Mark resolved</button>"
+        "Mark completed</button>"
       : '<span class="done">' + icon("circlecheck") + "Resolved</span>") +
     "</div>";
+  const pane = $("detail").querySelector(".detailcontent");
+  const latest = pane.querySelector(".latest")?.closest("article");
+  if (latest && latest.getBoundingClientRect().bottom > pane.getBoundingClientRect().bottom) {
+    pane.scrollTop += latest.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom + 12;
+  }
 }
 async function save(action) {
-  const r = state.detail;
-  if (!r || state.saving) return;
+  const row = state.detail;
+  if (!row || state.saving || state.loading) return;
   state.saving = true;
+  // A native select changes before its change event. Display the persisted value until SQLite confirms.
+  $("handling").value = row.status;
+  busyControls();
   notify("Saving change…");
-  $("detail")
-    .querySelectorAll("button,select")
-    .forEach((el) => (el.disabled = true));
+  const params = workspaceParams(row.id);
   try {
-    await api("requests/" + r.id, {
+    const snapshot = await api("requests/" + row.id + "?" + params, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, version: r.version }),
+      body: JSON.stringify({ action, version: row.version }),
     });
-    await refresh(state.id);
-    if (state.summary)
-      notify(action === "review_booking" ? "Booking review saved." : "Handling status saved.");
+    apply(snapshot, row.id);
+    const result =
+      action === "review_booking" ? "Booking details reviewed." : "Handling status: " + text(action) + ".";
+    notify(displayName(row) + " — " + result);
   } catch (err) {
-    if (err.status === 409) {
-      await refresh(state.id);
-      notify("Another update was saved. Review the latest details before trying again.", true);
-    } else {
-      if (state.detail) renderDetail();
-      notify("Could not confirm the change. Refresh to check the saved status.", true);
+    let message =
+      err.status === 409
+        ? "Another update was saved. Review the current details before retrying."
+        : "Could not confirm your change. Check the current status before retrying.";
+    try {
+      const current = await api("summary?" + params);
+      apply(current, row.id);
+    } catch {
+      renderWorkspace();
+      message += " Showing the last confirmed view. Refresh to check again.";
     }
+    notify(message, true);
   } finally {
     state.saving = false;
+    busyControls();
   }
 }
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button");
-  if (!b) return;
-  if (b.dataset.view || b.dataset.goto) viewPage(b.dataset.view || b.dataset.goto, b.dataset.filter || "all");
+  if (!b || state.saving) return;
+  if (b.dataset.view || b.dataset.goto) viewPage(b.dataset.view || b.dataset.goto, b.dataset.filter);
   else if (b.dataset.id) {
     state.tab = state.view === "sales" ? "opportunity" : "conversation";
-    select(Number(b.dataset.id));
-    if (matchMedia("(max-width: 760px)").matches) $("detail").scrollIntoView({ block: "start" });
-  } else if (b.dataset.tab) {
+    refresh(Number(b.dataset.id)).then(() => {
+      if (state.id === Number(b.dataset.id) && matchMedia("(max-width: 760px)").matches)
+        $("detail").scrollIntoView({ block: "start" });
+    });
+  } else if (b.dataset.tab && !state.loading) {
     state.tab = b.dataset.tab;
     renderDetail();
+    rememberNavigation();
   } else if (b.dataset.action) save(b.dataset.action);
   else if (b.id === "refresh") refresh();
 });
 $("filter").addEventListener("change", (e) => {
   state.filter = e.target.value;
-  selection(visibleRows(), state.id);
+  refresh();
 });
 $("search").addEventListener("input", (e) => {
   state.term = e.target.value;
-  selection(visibleRows(), state.id);
+  refresh();
 });
 $("detail").addEventListener("change", (e) => {
   if (e.target.id === "handling") save(e.target.value);
 });
 setControls();
 renderOverview();
-refresh(initialId);
+refresh(Number(locationParams.get("request")) || null);
