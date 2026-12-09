@@ -31,7 +31,7 @@ You need Git, Python 3 for the one-time credential setup, and a running Docker E
    | Browser field | Value to enter |
    |---|---|
    | Username | The value after `ADVISOR_USERNAME=`. Setup defaults to `advisor`. |
-   | Password | The value after `ADVISOR_PASSWORD=`. |
+   | Password | The value after `ADVISOR_PASSWORD=`. Setup defaults to `advisor`. |
 
    After sign-in, the cockpit displays the request queue. Your browser may remember the credentials and skip the prompt on subsequent visits.
 
