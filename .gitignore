@@ -1,6 +1,63 @@
-__pycache__/
-*.pyc
+# Local configuration and credentials
 .env
-eval/outputs/
+.env.*
+*.env
+*.env.*
+.envrc
 .venv/
+venv/
+
+# Runtime databases (including WAL, shared memory and rollback journals)
+/var/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+
+# Python tooling and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+
+# Frontend build products and browser test output
 node_modules/
+dist/
+build/
+.next/
+.vite/
+.cache/
+coverage/
+playwright-report/
+playwright/.cache/
+playwright/.auth/
+test-results/
+artifacts/
+
+# Scratch files
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+.DS_Store
+/tmp/
+/temp/
+
+# Local evaluation runs; the submission capture lives under ai-logs/
+/eval/outputs/
+/eval/outputs-*/
+/eval/outputs_*/
+/eval/results*.json
+!/results.json

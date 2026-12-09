@@ -1,0 +1,306 @@
+import asyncio
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+from agent.api import app
+from agent.llm import AttemptUsage
+from agent.orchestration import ThreadUsage, process_thread
+from agent.tools import MockToolClient, ticket_key
+
+
+@pytest.fixture
+def server():
+    path = Path(__file__).resolve().parents[2] / "mock-tools/app.py"
+    spec = importlib.util.spec_from_file_location("workflow_mock", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.cfg.min_delay_ms = module.cfg.max_delay_ms = module.cfg.failure_rate = 0
+    return module
+
+
+def message(text, number=1, sender="customer", phone="+917232425978", kind="text"):
+    return {"id": f"m{number}", "sender": sender, "text": text, "type": kind, "phone": phone,
+            "ts": f"2027-01-13T10:{number:02}:00+05:30", "channel": "whatsapp" if number == 1 else "sms"}
+
+
+def thread(*messages, tid="test-α"):
+    return {"thread_id": tid, "dealership": "Sharma Motors", "now": "2027-01-13T11:00:00+05:30",
+            "messages": list(messages or [message("Please book service tomorrow morning.")])}
+
+
+def fields(**changes):
+    return {
+        "intent": "service_booking", "vehicle": {"model": None, "reg_number": None},
+        "issue_category": "periodic_service", "urgency": "high", "mood": "neutral",
+        "requested_slot": {"date": "2027-01-14", "window": "morning"},
+        "slot_requested": True, "consent_message_id": "m1", "customer_name": None,
+        "escalation": {"escalate": False, "reason": "none"},
+        "sales_lead": {"is_lead": False, "interest": "none", "evidence": []},
+        "injection_detected": False, "needs_human": False, **changes,
+    }
+
+
+class Extractor:
+    rate_limited = False
+
+    def __init__(self, projected):
+        self.projected = projected
+
+    async def extract(self, conversation: str, usage: AttemptUsage) -> str:
+        assert json.loads(conversation)["now"].startswith("2027-")
+        usage.record(11, 22, 33)
+        return json.dumps(self.projected)
+
+
+class Dealership:
+    """Real supplied ASGI server behind a fault-injecting HTTP transport."""
+
+    def __init__(self, server, fault=None):
+        self.server = server
+        self.transport = httpx.ASGITransport(app=server.app)
+        self.fault = fault
+        self.writes = []
+        self.reads = []
+
+    async def dispatch(self, request):
+        path = request.url.path
+        assert path in {"/customer_lookup", "/slot_availability", "/create_ticket"}
+        if path == "/create_ticket":
+            body = json.loads(request.content)
+            self.writes.append((request.headers["idempotency-key"], body))
+            if len(self.writes) == 1 and self.fault == "conflict":
+                s = self.server.SLOTS[body["slot_id"]]
+                s["booked"] = s["capacity"]
+            if self.fault == "always_after" or (len(self.writes) == 1 and self.fault == "after"):
+                request.headers["X-Test-Force-Fail"] = "after"
+            result = await self.transport.handle_async_request(request)
+            if len(self.writes) == 1 and self.fault == "lost":
+                assert result.status_code == 200
+                raise httpx.ReadTimeout("reply lost after the mock committed", request=request)
+            return result
+        self.reads.append(path)
+        if (self.fault == "read_503" and len(self.reads) == 1) or self.fault == "persistent_read_503":
+            return httpx.Response(503)
+        return await self.transport.handle_async_request(request)
+
+    async def process(self, source=None, extraction=None):
+        async with httpx.AsyncClient(base_url="http://mock-tools", transport=httpx.MockTransport(self.dispatch)) as client:
+            return await process_thread(source or thread(), Extractor(extraction or fields()), ThreadUsage(),
+                                        MockToolClient(client))
+
+
+@pytest.mark.parametrize("fault", [None, "after", "lost", "read_503"])
+def test_confirmed_booking_with_real_mock(server, fault):
+    desk = Dealership(server, fault)
+    initial = server.SLOTS["S0114M"]["booked"]
+    result = asyncio.run(desk.process())
+    assert result["booking"] == {"status": "booked", "slot_id": "S0114M", "ticket_id": "T00001"}
+    assert result["customer_id"] == "C0001"
+    assert result["vehicle"] == {"model": "Kia Seltos", "reg_number": "KA05RY5217"}
+    assert result["usage"] == {"llm_calls": 1, "prompt_tokens": 11, "completion_tokens": 22}
+    assert len(server.TICKETS) == 1 and server.SLOTS["S0114M"]["booked"] == initial + 1
+    if fault in {"after", "lost"}:
+        assert len(desk.writes) == 2 and desk.writes[0] == desk.writes[1]
+    if fault == "read_503":
+        assert desk.reads.count("/customer_lookup") == 2
+
+
+def test_conflict_creates_one_open_ticket(server):
+    desk = Dealership(server, "conflict")
+    result = asyncio.run(desk.process())
+    assert result["booking"] == {"status": "awaiting_customer", "slot_id": None, "ticket_id": "T00001"}
+    assert [body["slot_id"] for _, body in desk.writes] == ["S0114M", None]
+    assert len({key for key, _ in desk.writes}) == len(server.TICKETS) == 1
+
+
+def test_unconfirmed_commit_recovers_on_resubmission(server):
+    desk = Dealership(server, "always_after")
+    first = asyncio.run(desk.process())
+    assert len(desk.writes) == 3 and len(server.TICKETS) == 1
+    assert first["needs_human"] and first["booking"] == {
+        "status": "awaiting_customer", "ticket_id": None, "slot_id": None,
+    }
+    recovered = asyncio.run(Dealership(server).process())
+    assert recovered["booking"]["ticket_id"] == "T00001" and len(server.TICKETS) == 1
+
+
+def test_concurrent_and_fresh_client_replays_after_last_place_consumed(server):
+    server.SLOTS["S0114M"]["capacity"] = server.SLOTS["S0114M"]["booked"] + 1
+    desk = Dealership(server)
+    async def submit():
+        return await asyncio.gather(desk.process(), desk.process())
+    responses = asyncio.run(submit())
+    fresh = Dealership(server)
+    responses.append(asyncio.run(fresh.process()))
+    assert all(t["booking"] == {"status": "booked", "ticket_id": "T00001", "slot_id": "S0114M"} for t in responses)
+    assert fresh.writes[0][1]["slot_id"] is None  # Now full, the key still retrieves the original receipt.
+    assert {key for key, _ in desk.writes + fresh.writes} == {ticket_key(thread()["thread_id"])}
+    assert len(server.TICKETS) == 1
+
+
+@pytest.mark.parametrize(("text", "date", "reason"), [
+    ("Please book Saturday morning", "2027-01-16", "full"),
+    ("Please book Sunday morning", "2027-01-17", "closed"),
+    ("Please book tomorrow morning", "2027-02-30", "invalid_date"),
+    ("Please book tomorrow morning", "2027-01-15", "wrong_relative_date"),
+    ("Is tomorrow morning available? Just checking", "2027-01-14", "inquiry"),
+    ("Do not book tomorrow morning", "2027-01-14", "negative"),
+    ("Please book tomorrow", "2027-01-14", "missing_window"),
+    ("Please remind me about my appointment tomorrow morning.", "2027-01-14", "reminder"),
+])
+def test_unsafe_or_unavailable_slot(server, text, date, reason):
+    desk = Dealership(server)
+    result = asyncio.run(desk.process(thread(message(text)), fields(requested_slot={"date": date, "window": "morning"})))
+    assert result["booking"]["ticket_id"] == "T00001" and result["booking"]["slot_id"] is None
+    assert result["booking"]["status"] != "booked"
+    assert [body["slot_id"] for _, body in desk.writes] == [None]
+    if reason == "wrong_relative_date":
+        assert result["requested_slot"]["date"] == "2027-01-14" and result["needs_human"]
+    if reason == "invalid_date":
+        assert result["needs_human"] and result["requested_slot"] is None
+        assert result["booking"]["status"] == "awaiting_customer"
+    if reason == "full":
+        assert result["booking"]["status"] == "awaiting_customer" and "/slot_availability" in desk.reads
+
+
+@pytest.mark.parametrize("intent", ["payment_query", "insurance_renewal", "status_query", "other", "cancel"])
+def test_non_booking_intents_cannot_consume_capacity(server, intent):
+    desk = Dealership(server)
+    result = asyncio.run(desk.process(extraction=fields(intent=intent)))
+    assert result["requested_slot"] is None
+    assert result["booking"] == {"status": "not_needed", "slot_id": None, "ticket_id": "T00001"}
+    assert "/slot_availability" not in desk.reads
+
+
+def test_no_customer_consent_to_dealer_offer(server):
+    source = thread(message("How much is the service?"), message("Please book tomorrow morning.", 2, "dealer"))
+    for consent_id in (None, "m2"):
+        desk = Dealership(server)
+        result = asyncio.run(desk.process(source, fields(consent_message_id=consent_id)))
+        assert result["booking"]["status"] == "awaiting_customer"
+        assert "/slot_availability" not in desk.reads
+
+
+def test_reschedule_and_cancellation_follow_latest_customer_turn(server):
+    source = thread(message("Please book tomorrow morning."), message("Actually move it to Friday evening.", 2))
+    revised = fields(intent="reschedule", consent_message_id="m2", requested_slot={"date": "2027-01-15", "window": "evening"})
+    desk = Dealership(server)
+    moved = asyncio.run(desk.process(source, revised))
+    assert moved["intent"] == "reschedule" and moved["booking"]["slot_id"] == "S0115E"
+    source["thread_id"] = "a-different-thread"
+    source["messages"].append(message("Please cancel my appointment.", 3))
+    cancelled = asyncio.run(desk.process(source, revised))
+    assert cancelled["intent"] == "cancel" and cancelled["requested_slot"] is None
+    assert cancelled["booking"]["status"] == "not_needed" and server.TICKETS[-1]["slot_id"] is None
+
+
+def test_stale_customer_choice_and_forwarded_text(server):
+    desk = Dealership(server)
+    source = thread(message("Please book tomorrow morning."), message("Actually Friday evening please", 2))
+    assert asyncio.run(desk.process(source))["booking"]["slot_id"] is None
+    forwarded = thread(message("Please book tomorrow morning.", kind="forwarded"), tid="forward")
+    assert asyncio.run(desk.process(forwarded))["booking"]["slot_id"] is None
+
+
+@pytest.mark.parametrize(("text", "mood", "reason"), [
+    ("The brakes are failing, I'm furious and will take you to consumer court!", "angry", "legal_threat"),
+    ("I will report you to the police.", "neutral", "legal_threat"),
+    ("Smoke coming from the bonnet. I'm furious.", "angry", "safety_risk"),
+    ("Unsafe to drive, the car caught fire.", "neutral", "safety_risk"),
+    ("I am furious with the work.", "neutral", "angry"),
+    ("I'm disappointed, could you please check?", "frustrated", "none"),
+    ("There is no smoke, please check the fan.", "neutral", "none"),
+])
+def test_escalation_priority_sent_to_manager(server, text, mood, reason):
+    desk = Dealership(server)
+    result = asyncio.run(desk.process(thread(message(text)), fields(intent="complaint", slot_requested=False, mood=mood)))
+    assert result["escalation"] == {"escalate": reason != "none", "reason": reason}
+    assert server.TICKETS[0]["escalate"] == (reason != "none")
+    if reason != "none":
+        assert result["urgency"] == "high"
+
+
+def test_unknown_and_ambiguous_customers(server):
+    desk = Dealership(server)
+    unknown = thread(message("Hello", phone="+910000000000"))
+    result = asyncio.run(desk.process(unknown, fields(intent="other", slot_requested=False)))
+    assert result["customer_id"] is None and result["vehicle"] == {"model": None, "reg_number": None}
+    ambiguous = thread(message("Rahul here. Please book tomorrow morning.", phone="+910000000000"), tid="ambiguous")
+    result = asyncio.run(desk.process(ambiguous, fields(customer_name="Rahul")))
+    assert result["customer_id"] is None and result["needs_human"] and result["booking"]["slot_id"] is None
+
+
+def test_reg_lookup_and_conflicting_exact_identities(server):
+    desk = Dealership(server)
+    source = thread(message("My registration is ka05-ry 5217. Please book tomorrow morning.", phone="+910000000000"))
+    result = asyncio.run(desk.process(source, fields(vehicle={"model": "incorrect", "reg_number": "ka05-ry 5217"})))
+    assert result["customer_id"] == "C0001" and result["vehicle"]["model"] == "Kia Seltos"
+    other = thread(message("KA51 RF3136. Please book tomorrow morning."), tid="conflict")
+    result = asyncio.run(desk.process(other))
+    assert result["customer_id"] is None and result["needs_human"] and result["booking"]["slot_id"] is None
+
+
+def test_unavailable_lookup_creates_open_review_ticket(server):
+    desk = Dealership(server, "persistent_read_503")
+    result = asyncio.run(desk.process())
+    assert result["needs_human"] and result["customer_id"] is None
+    assert result["booking"] == {"status": "awaiting_customer", "ticket_id": "T00001", "slot_id": None}
+
+
+def test_public_process_calls_real_mock(server, monkeypatch):
+    for key in ("LLM_PROVIDER", "LLM_MODEL", "LLM_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    desk = Dealership(server)
+    async def check():
+        async with (app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.MockTransport(desk.dispatch),
+                                                                       base_url="http://tools") as tools):
+            app.state.provider = Extractor(fields())
+            app.state.tools = MockToolClient(tools)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as client:
+                response = await client.post("/process", json=thread())
+                assert response.status_code == 200
+                assert response.json()["booking"] == {"status": "booked", "slot_id": "S0114M", "ticket_id": "T00001"}
+                assert response.headers["X-LLM-Usage"] == "complete"
+    asyncio.run(check())
+
+
+def test_single_dealer_offer_requires_customer_acceptance(server):
+    source = thread(message("I'd like to book a service."),
+                    message("We have Thursday morning available. Shall I book it?", 2, "dealer"),
+                    message("Yes, please.", 3))
+    desk = Dealership(server)
+    result = asyncio.run(desk.process(source, fields(consent_message_id="m3")))
+    assert result["booking"]["slot_id"] == "S0114M"
+
+
+def test_multilingual_correction_against_thread_now(server):
+    source = thread(message("सर्विस शुक्रवार शाम बुक कर दो"), message("नहीं, कल सुबह रख दो", 2))
+    desk = Dealership(server)
+    result = asyncio.run(desk.process(source, fields(consent_message_id="m2")))
+    assert result["booking"]["slot_id"] == "S0114M"
+
+
+def test_model_only_vehicle_is_not_attributed_to_unknown_customer(server):
+    desk = Dealership(server)
+    source = thread(message("Please check my invoice", phone="+910000000000"))
+    result = asyncio.run(desk.process(source, fields(intent="payment_query", slot_requested=False,
+                                                     vehicle={"reg_number": "KA05RY5217", "model": "Kia Seltos"})))
+    assert result["customer_id"] is None and result["vehicle"] == {"model": None, "reg_number": None}
+
+
+def test_key_survives_separate_python_processes():
+    code = "from agent.tools import ticket_key; print(ticket_key('test-α'))"
+    for seed in ("11", "29"):
+        key = subprocess.check_output(
+            [sys.executable, "-B", "-c", code], cwd=Path(__file__).resolve().parents[2],
+            env={**os.environ, "PYTHONHASHSEED": seed}, text=True,
+        ).strip()
+        assert key == ticket_key("test-α")
+    assert ticket_key("test-α") != ticket_key("test-β")

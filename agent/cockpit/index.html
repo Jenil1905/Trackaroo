@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#103c35" />
+    <title>Request queue · Trackaroo</title>
+    <link rel="stylesheet" href="/app/assets/brand.css" />
+    <link rel="stylesheet" href="/app/assets/cockpit.css" />
+    <script type="module" src="/app/assets/cockpit.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to requests</a>
+    <div class="shell">
+      <aside class="sidebar">
+        <a class="brand" href="/app"
+          ><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>Trackaroo</a
+        >
+        <div class="sidebody">
+          <div class="navlabel">Workspace</div>
+          <nav aria-label="Workspace">
+            <button data-view="queue" class="active"><i data-icon="inbox"></i>Request queue</button>
+            <button data-view="attention">
+              <i data-icon="flag"></i>Needs attention<span id="nav-attention"></span>
+            </button>
+            <button data-view="sales"><i data-icon="spark"></i>Sales opportunities</button>
+          </nav>
+        </div>
+        <div class="lanes" aria-hidden="true"><b></b><b></b><b></b><b></b><b></b></div>
+        <div class="profile">
+          <span class="profile-icon"><i data-icon="person"></i></span
+          ><span><strong>Service advisor</strong><small>Advisor workspace</small></span>
+        </div>
+      </aside>
+      <div class="workspace">
+        <header class="topbar">
+          <div class="crumb">
+            <i data-icon="grid"></i><span>Workspace</span><b>/</b><strong id="crumb">Request queue</strong>
+          </div>
+          <div class="location"><i data-icon="pin"></i><span id="location">Service desk</span></div>
+        </header>
+        <main id="main" tabindex="-1">
+          <div class="pagehead">
+            <div>
+              <h1 id="page-title">Request queue</h1>
+              <p id="subtitle">Customer conversations, bookings and follow-ups.</p>
+            </div>
+            <button id="refresh" class="btn refresh"><i data-icon="refresh"></i>Refresh</button>
+          </div>
+          <section class="metrics" aria-label="Request overview" id="metrics"></section>
+          <div id="notice" role="status" aria-live="polite"></div>
+          <div class="desk">
+            <section class="panel listpanel" aria-labelledby="list-title">
+              <div class="paneltitle">
+                <h2 id="list-title">Customer requests</h2>
+                <span id="list-count" class="count"></span>
+              </div>
+              <div class="listtools">
+                <label class="search"
+                  ><i data-icon="search"></i
+                  ><input
+                    id="search"
+                    type="search"
+                    placeholder="Search name, vehicle or number"
+                    aria-label="Search requests"
+                /></label>
+                <div class="filterline">
+                  <i data-icon="filter"></i
+                  ><select id="filter" aria-label="Filter requests"></select
+                  ><span id="sort-label">Latest first</span>
+                </div>
+              </div>
+              <div class="requests" id="requests" aria-live="polite">
+                <p class="placeholder">Loading requests…</p>
+              </div>
+            </section>
+            <section id="detail" class="panel detailpanel" aria-label="Selected request" aria-busy="true">
+              <div class="empty">Loading conversation…</div>
+            </section>
+          </div>
+        </main>
+      </div>
+    </div>
+    <noscript>Enable JavaScript to view and manage customer requests.</noscript>
+  </body>
+</html>

@@ -1,0 +1,32 @@
+:root {
+  --ink: #182e29;
+  --forest: #123d35;
+  --green: #147554;
+  --muted: #576c64;
+  --line: #d9e2dc;
+  --paper: white;
+  --bg: #f4f7f3;
+}
+
+.brandmark {
+  display: flex;
+  gap: 3px;
+  align-items: center;
+  transform: skew(-23deg);
+  width: 32px;
+  height: 27px;
+}
+.brandmark i {
+  width: 7px;
+  height: 22px;
+  background: #a8df96;
+  border-radius: 2px;
+}
+.brandmark i:nth-child(1) {
+  height: 13px;
+  margin-top: 9px;
+}
+.brandmark i:nth-child(3) {
+  height: 17px;
+  align-self: flex-start;
+}

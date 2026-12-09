@@ -1,70 +1,116 @@
-# Trackaroo Round 2 starter kit: Service Desk Agent
+# Trackaroo
 
-Read [BRIEF.md](BRIEF.md) first. It explains the problem, what to submit and how you're scored. This README covers how to use the kit.
+Trackaroo turns Hindi, Hinglish and English dealership conversations into service requests. An advisor can read the original WhatsApp or SMS messages, review the requested booking, follow up on a safety complaint, and see the exact customer words behind a sales opportunity.
 
-## What's in here
-| Path | What it is |
-|---|---|
-| `BRIEF.md` | The assignment |
-| `schema/thread.schema.json` | What your agent receives: the body of `POST /process` |
-| `schema/ticket.schema.json` | What your agent must return. Read every field description. |
-| `dev/labelled/` | 60 practice threads (`threads/`) with the correct answers (`labels/`) |
-| `dev/unlabelled/threads/` | 40 more threads without answers. You can label them yourself. |
-| `mock-tools/` | The dealership's tool server: customer lookup, slots, tickets. It is slow and fails on purpose. |
-| `eval/run_dev.py`, `eval/score.py` | Run your agent on the dev set and score it with the same metrics we use |
-| `docker-compose.yml` | Starts the mock tools. Add your own agent service. |
+## Run locally
 
-## Quick start
-```bash
-# 1. Start the mock tools (port 8081)
-docker compose up mock-tools
+Install Docker Engine or Docker Desktop with the Compose v2 plugin. Run these commands from the repository root. Ports 8000 and 8081 must be available. A local Python installation is only needed for tests, the evaluator or running the agent outside Docker.
 
-# 2. Try them
-curl "http://localhost:8081/customer_lookup?phone=%2B917232425978"
-curl "http://localhost:8081/slot_availability?date=2027-01-14"
-
-# 3. Start your agent on port 8000, then run it on the labelled dev set
-pip install -r eval/requirements.txt
-python eval/run_dev.py --agent http://localhost:8000/process --tools http://localhost:8081 \
-  --threads dev/labelled/threads --out eval/outputs
-python eval/score.py --outputs eval/outputs --labels dev/labelled/labels --tools http://localhost:8081
+```sh
+docker compose up --build
 ```
 
-## The tools your agent can call
-These are at `MOCK_TOOLS_URL`, which is `http://mock-tools:8081` inside Docker Compose.
+With the three `LLM_*` variables unset, the website and cockpit work without credentials. On first startup the cockpit imports the 60 previously processed development conversations. New submissions in this mode take the human-review path. The Compose named volume `advisor-data` keeps advisor work across restarts.
 
-| Call | Returns |
+| Local URL | Purpose |
 |---|---|
-| `GET /customer_lookup?phone=+91...` or `?reg_number=KA05RY5217` | One customer with their vehicles, open job, pending payment and insurance expiry. 404 if not found. |
-| `GET /customer_lookup?name=rahul` | `{"matches": [...]}`, up to 5 |
-| `GET /slot_availability?date=YYYY-MM-DD[&window=morning\|afternoon\|evening]` | With `window`: one slot `{slot_id, date, window, available, remaining}`. Without it: a list of that day's slots. 404 on Sundays (`closed_sunday`) and outside the slot range (`out_of_range`). |
-| `POST /create_ticket` | Takes `{thread_id, customer_id, intent, slot_id, summary, escalate}` and an optional `Idempotency-Key` header. Returns `{ticket_id, slot_id, status}`, or 409 if the slot is full. |
+| [Product page](http://localhost:8000/) | Features, workflow and screenshots of the actual cockpit |
+| [Service Desk](http://localhost:8000/app) | Request queue, conversation details, bookings and sales evidence |
+| [Interactive API](http://localhost:8000/docs) | FastAPI route documentation |
+| [Agent health](http://localhost:8000/health) | Agent health endpoint |
+| [Mock health](http://localhost:8081/health) | Dealership simulator |
 
-Every call takes 1–3 seconds and fails with **HTTP 503 about 15% of the time**. Some `create_ticket` failures happen *after* the ticket is saved. If you retry without an `Idempotency-Key`, you will create duplicate tickets, and duplicates cost points. Create exactly one ticket per thread.
+### Enable live extraction
 
-For testing you can set `FAILURE_RATE=0`, `MIN_DELAY_MS=0` and `MAX_DELAY_MS=0`, but your agent must work with the defaults. `POST /admin/reset` clears tickets between runs. The `/admin/*` endpoints are for testing only; your agent must not call them.
+Create a local `.env` for Compose, or export the variables in your shell. The evaluated configuration used `LLM_PROVIDER=groq` and `LLM_MODEL=openai/gpt-oss-20b`. Supply your own free-tier credential through `LLM_API_KEY`. Configure all three together and run `docker compose up -d` to apply changes. The application reads environment variables at startup; Compose performs the local file interpolation.
 
-## The world
-- The dealership is Sharma Motors Service, Bengaluru, a multi-brand service centre.
-- Every thread has a `now` timestamp in January 2027. Resolve "kal", "parso" and "next Saturday" against `now`, not against today's date.
-- Slots run Monday to Saturday from 2027-01-12 to 2027-02-06, in three windows: morning, afternoon and evening. Sundays are closed. Some slots are already full.
-- **Never book a slot the customer didn't ask for.** If their slot is full or unclear, set `booking.status` to `awaiting_customer`.
+| Variable | Behaviour |
+|---|---|
+| `LLM_PROVIDER` | `groq` or `gemini`. Leave the provider, model and key unset for the offline preview. |
+| `LLM_MODEL` | The Groq adapter accepts `openai/gpt-oss-20b` and `openai/gpt-oss-120b`. The Gemini adapter accepts `gemini-3.1-flash-lite`. Provider access depends on the account. |
+| `LLM_API_KEY` | Private credential for the selected provider. Keep it in the environment or ignored local file. |
+| `MOCK_TOOLS_URL` | Defaults to `http://mock-tools:8081` in Compose and `http://localhost:8081` for a host process. |
+| `ADVISOR_IMPORT_HISTORY` | Defaults to `1`. Set to `0` before starting with a fresh database for an empty queue. Existing records persist. |
+| `ADVISOR_DB_PATH` | Defaults to `var/advisor.sqlite3` for a host process. Compose sets `/data/advisor.sqlite3` inside its named volume. |
 
-## Your agent's contract
-- `POST /process`: the body is one thread (see `thread.schema.json`). It returns one ticket (see `ticket.schema.json`) within 120 s.
-- Read `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` and `MOCK_TOOLS_URL` from the environment. We grade with our own keys, using the models you chose.
-- Use **free models only**: the Groq free tier, the Gemini API free tier, OpenRouter `:free` models, or local models through Ollama.
-- `docker compose up` must start both the mock tools and your agent.
-- Fill `usage` honestly with the LLM calls and tokens for each thread.
+The mock service’s Compose settings specify a 15% injected failure rate and 1–3 second delays. Its own environment also supports `SEED` for reproducible failures.
 
-## Submitting
-Your repo must contain:
-- the agent;
-- `results.json`, with your own dev numbers in the keys that `score.py --json` prints: `intent_f1`, `field_accuracy`, `escalation_recall`, `avg_llm_calls`, `avg_tokens`;
-- `DECISIONS.md`;
-- `ai-logs/`;
-- the cockpit at `/app` and the landing page at `/` of your live URL.
+## Architecture
 
-Then fill in the Google Form linked in the email.
+```mermaid
+flowchart LR
+    Input[Conversation thread] --> API[FastAPI /process]
+    API --> Engine[Extraction and workflow]
+    Engine <-->|Structured JSON| Provider[Groq or Gemini]
+    Engine <-->|Customer, slot, keyed ticket| Tools[Dealership mock]
+    Engine --> Validate[Validate ticket]
+    Validate --> DB[(SQLite)]
+    Validate --> Response[Ticket response]
+    Browser[Advisor cockpit] <-->|Read requests and update status| Advisor[Advisor API]
+    Advisor <--> DB
+```
 
-We score your agent on a separate hidden set of about 200 threads. We also compare your `results.json` with what we measure. Overfitting to the dev set will show up as a big gap, so report your numbers honestly.
+- The extraction step reads the whole conversation and identifies the final request, vehicle clues, issue, urgency and mood. A separate check looks for attempts to override dealership rules.
+- The workflow resolves customer identity, checks dates against the supplied thread clock, verifies service consent and requests the exact slot. It records booking success only on a confirmed tool receipt.
+- Legal threats, unsafe vehicles, angry customers and uncertain cases appear in the advisor workflow. Sales enquiries about a vehicle, exchange, accessories or extended warranty carry evidence from customer messages.
+- The SQLite store keeps one record per thread. Advisor handling status and booking-review state are separate from the processing result. The cockpit supports assignment to a shared follow-up queue, resolution and reopening.
+
+The stack uses Python 3.12, FastAPI/Uvicorn, HTTPX, JSON Schema and SQLite. Both web pages use local HTML, CSS and JavaScript assets. Docker Compose runs the agent and the supplied dealership mock. [Design decisions](DECISIONS.md)
+
+## API
+
+| Method and path | Contract |
+|---|---|
+| `GET /health` | Returns `{"status":"ok"}`. |
+| `POST /process` | Accepts one thread and returns one schema-validated ticket. Usage counts are per submission. The `X-LLM-Usage` header is `complete` or `partial`. |
+| `GET /api/advisor/summary` | Queue counts and dealership names. |
+| `GET /api/advisor/requests` | Request summaries, newest message activity first. |
+| `GET /api/advisor/requests/{id}` | Request details, chronological messages and sales evidence. Use the numeric advisor ID from the list. |
+| `PATCH /api/advisor/requests/{id}` | Send an `action` and the current integer `version`. Actions are `new`, `in_progress`, `follow_up`, `resolved` and `review_booking`. Returns the updated detail. |
+
+A processing request includes `thread_id`, `dealership`, `now` and `messages`. Malformed JSON returns 400, an unsupported media type returns 415, and an invalid thread returns 422. Advisor edits return 404 for a missing request and 409 for a stale version. [Thread schema](schema/thread.schema.json) · [Ticket schema](schema/ticket.schema.json)
+
+To submit a real development example to a local instance:
+
+```sh
+curl -sS http://localhost:8000/process \
+  -H 'Content-Type: application/json' \
+  --data-binary @dev/labelled/threads/D001.json
+```
+
+This runs the workflow and can create a ticket or consume a slot in the local mock.
+
+## Tests and evaluation
+
+For host development, use Python 3.12 with venv support:
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r agent/requirements-test.txt -r mock-tools/requirements.txt -r eval/requirements.txt
+python -m pytest -q agent/tests mock-tools/tests
+```
+
+The tests use mocked model responses and isolated databases. To serve the app from this environment, start the mock with `docker compose up -d mock-tools` and run `python -m uvicorn agent.api:app --host 127.0.0.1 --port 8000` from the project root. Set any live provider variables in that process’s environment.
+
+| Official development metric | 60 labelled threads |
+|---|---:|
+| Intent macro F1 | 0.861184 |
+| Abstention-adjusted field accuracy | 76.29% |
+| Escalation recall | 88.89% (8/9) |
+| Average model calls | 1.00 |
+| Average tokens | 1,600.38 |
+| Booking accuracy | 75.00% (45/60) |
+
+All 60 responses passed schema validation. The archived mock audit recorded zero duplicate tickets and zero forbidden bookings. Endpoint latency was 6.397 s at p50 and 11.462 s at p95. These measurements apply to the labelled development set. The reproducible score replay uses the saved predictions and requires no inference. [Exact results](results.json) · [Official evaluation and replay](ai-logs/07-official-evaluation.md) · [Captured predictions](ai-logs/06-live-predictions.jsonl)
+
+For a **fresh live evaluation**, use a disposable mock and advisor database. The supplied runner resets the specified mock and submits the threads to the agent:
+
+```sh
+python eval/run_dev.py --agent http://localhost:8000/process --tools http://localhost:8081 --threads dev/labelled/threads --out eval/outputs
+python eval/score.py --outputs eval/outputs --labels dev/labelled/labels --tools http://localhost:8081 --json
+```
+
+## Operating limits
+
+The cockpit assumes a trusted dealership network and has a shared advisor queue. Restrict access to customer conversations, workflow mutations and processing before a real deployment, and keep the mock administration port private. The mock holds its own tickets and inventory in memory; historical cockpit imports do not recreate those bookings. Groq’s development run still missed some non-booking deadlines, pickup requests and a split-sentence buying enquiry. The public landing page uses recorded screenshots, and local verification does not establish a hosted service URL.
