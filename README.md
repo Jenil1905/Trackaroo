@@ -14,7 +14,7 @@ You need Git, Python 3 for the one-time credential setup, and a running Docker E
    python3 demo/setup_env.py
    ```
 
-   On Windows, use `py -3 demo/setup_env.py` if needed. Setup creates an ignored `.env` alongside `docker-compose.yml` with a local advisor username and a randomly generated password. Running setup again preserves the file. If you already have a partial `.env`, add the missing `ADVISOR_USERNAME` or `ADVISOR_PASSWORD` entry in your editor, using a password manager for a new password. Never commit or publish credentials.
+   On Windows, use `py -3 demo/setup_env.py` if needed. On a fresh checkout, the setup script creates a repository-root `.env` with the default username `advisor` and a randomly generated password. Running setup again preserves the file. If you already have a partial `.env`, add the missing `ADVISOR_USERNAME` or `ADVISOR_PASSWORD` entry in your editor, using a password manager for a new password. Never commit or publish `.env` or its credentials.
 
 2. Start the complete application from the repository root.
 
@@ -24,7 +24,16 @@ You need Git, Python 3 for the one-time credential setup, and a running Docker E
 
    Leave this command running. Compose starts the private dealership mock automatically, waits for its health check, then starts the agent. Both services use named volumes. The mock needs no separate terminal or manual startup.
 
-3. Open the [public landing page](http://localhost:8000/) and click **Open Desk**. The link opens the [advisor cockpit](http://localhost:8000/app), where your browser prompts for the advisor login. To retrieve it, open the repository-root `.env` in your local editor. Copy the value **after the first equals sign** on the `ADVISOR_USERNAME=` line into the username field and the value on the `ADVISOR_PASSWORD=` line into the password field. After sign-in, the cockpit displays the request queue. A browser that remembers the login may open the cockpit immediately.
+3. Open the [public landing page](http://localhost:8000/). It requires no login. Click **Open Desk** to open the [protected advisor cockpit](http://localhost:8000/app). Your browser displays its native HTTP Basic Authentication prompt.
+
+   Open the repository-root `.env` in your local text editor. Use the **configured values** for both fields.
+
+   | Browser field | Value to enter |
+   |---|---|
+   | Username | The value after `ADVISOR_USERNAME=`. Setup defaults to `advisor`. |
+   | Password | The value after `ADVISOR_PASSWORD=`. |
+
+   After sign-in, the cockpit displays the request queue. Your browser may remember the credentials and skip the prompt on subsequent visits.
 
 **Troubleshooting.** From the repository root in another terminal:
 
@@ -34,7 +43,9 @@ docker compose logs --tail=40 agent mock-tools
 curl -i http://localhost:8000/health
 ```
 
-Both services should become healthy and the health endpoint should return HTTP 200. For a fresh sign-in test, open the landing page in a private browser window. If the login is rejected, check that the two advisor settings are present in `.env` and that shell variables with the same names are not overriding them. After editing `.env`, run `docker compose up -d` to apply it. Stop with Ctrl+C in the foreground terminal or run `docker compose stop`. Both preserve the saved queue and mock state.
+Both services should become healthy and the health endpoint should return HTTP 200. Stop with Ctrl+C in the foreground terminal or run `docker compose stop`. Both preserve the saved queue and mock state.
+
+**If sign-in is rejected**, open `.env` privately in your editor and recheck both values. Keep the file, its contents and screenshots out of support messages. Shell variables with the same names override the file. After correcting the configuration, run `docker compose up -d` and try **Open Desk** in a fresh private browser window.
 
 ### Enable live extraction
 

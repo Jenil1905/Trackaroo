@@ -550,7 +550,8 @@ h3 {
     gap: 8px;
   }
   .hero-actions .button {
-    padding: 11px 12px;
+    gap: 6px;
+    padding: 11px 10px;
   }
   .message {
     width: 92%;
@@ -683,6 +684,9 @@ h3 {
   }
   .mast nav {
     gap: 15px;
+  }
+  .hero-actions {
+    margin-top: 16px;
   }
   .hero-actions .button {
     font-size: 13px;

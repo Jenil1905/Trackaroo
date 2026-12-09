@@ -208,8 +208,19 @@ async function main() {
   await cdp("Fetch.enable", { handleAuthRequests: true, patterns: [{ urlPattern: base + "/*" }] });
   await cdp("Page.navigate", { url: base + "/" });
   await until("document.querySelector('a[href=\"/app\"]') && document.readyState==='complete'");
-  for (const width of [320, 390, 768, 1440]) {
-    await cdp("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+  for (const [width, height] of [[320, 700], [390, 844], [768, 1024], [1280, 720], [1440, 900]]) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    // The preview controls below can move focus down the page between viewport checks.
+    await js("window.scrollTo({ top: 0, behavior: 'instant' })");
+    const guidanceVisible = await js(`(() => {
+      const button = document.querySelector('.hero-actions a[href="/app"]');
+      const note = document.getElementById(button.getAttribute('aria-describedby'));
+      const rect = note.getBoundingClientRect();
+      const gap = rect.top - button.getBoundingClientRect().bottom;
+      return scrollY === 0 && note.checkVisibility() && rect.height > 0 &&
+        gap >= 0 && gap <= 24 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth;
+    })()`);
+    assert.ok(guidanceVisible, "Sign-in guidance must be visible below Open Desk at " + width + "×" + height);
     assert.ok(await js("document.documentElement.scrollWidth<=innerWidth"));
     await click('label[for="shot-sales"]');
     await until("document.querySelector('.gallery-frame.sales img').naturalWidth > 0");
@@ -222,7 +233,7 @@ async function main() {
   await click('.hero-actions a[href="/app"]');
   await until("document.querySelector('.row.current') && !document.querySelector('#detail').inert");
   assert.deepEqual(challenges, [base + "/app"]);
-  console.log("Anonymous landing page at four widths; Open Desk prompted once and authenticated the cockpit.");
+  console.log("Anonymous landing page and sign-in instructions at five widths; Open Desk prompted once and authenticated the cockpit.");
   if (capture) {
     const save = async (name) => {
       await js("document.fonts.ready.then(()=>true)");

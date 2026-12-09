@@ -38,7 +38,8 @@ def test_product_page_links_and_static_assets():
         assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
         assert client.get("/favicon.ico").headers["content-type"] == "image/svg+xml"
         assert "www-authenticate" not in page.headers and "Open Desk" in page.text
-        assert "Advisor sign-in required" in page.text
+        assert "When your browser asks you to sign in" in page.text
+        assert "advisor username and password saved during setup in your local <code>.env</code>" in page.text
         links = PageLinks()
         links.feed(page.text)
         assert {"#features", "#workflow", "#preview", "/app"} <= set(links.links)
