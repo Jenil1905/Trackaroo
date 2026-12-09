@@ -2,25 +2,39 @@
 
 Trackaroo turns Hindi, Hinglish and English dealership conversations into service requests. An advisor can read the original WhatsApp or SMS messages, review the requested booking, follow up on a safety complaint, and see the exact customer words behind a sales opportunity.
 
-## Run locally
+## Quick Start / Evaluator Guide
 
-Install Docker Engine or Docker Desktop with the Compose v2 plugin. Run these commands from the repository root. The default host binding is 127.0.0.1:8000. A local Python installation is only needed for tests, the evaluator or running the agent outside Docker.
+You need Git, Python 3 for the one-time credential setup, and a running Docker Engine or Docker Desktop with Compose v2. Port 8000 must be available. You can explore the landing page and the recorded cockpit queue without a model API key.
+
+1. Clone the repository and create your local configuration.
+
+   ```sh
+   git clone https://github.com/Jenil1905/Trackaroo.git
+   cd Trackaroo
+   python3 demo/setup_env.py
+   ```
+
+   On Windows, use `py -3 demo/setup_env.py` if needed. Setup creates an ignored `.env` alongside `docker-compose.yml` with a local advisor username and a randomly generated password. Running setup again preserves the file. If you already have a partial `.env`, add the missing `ADVISOR_USERNAME` or `ADVISOR_PASSWORD` entry in your editor, using a password manager for a new password. Never commit or publish credentials.
+
+2. Start the complete application from the repository root.
+
+   ```sh
+   docker compose up --build
+   ```
+
+   Leave this command running. Compose starts the private dealership mock automatically, waits for its health check, then starts the agent. Both services use named volumes. The mock needs no separate terminal or manual startup.
+
+3. Open the [public landing page](http://localhost:8000/) and click **Open Desk**. The link opens the [advisor cockpit](http://localhost:8000/app), where your browser prompts for the advisor login. To retrieve it, open the repository-root `.env` in your local editor. Copy the value **after the first equals sign** on the `ADVISOR_USERNAME=` line into the username field and the value on the `ADVISOR_PASSWORD=` line into the password field. After sign-in, the cockpit displays the request queue. A browser that remembers the login may open the cockpit immediately.
+
+**Troubleshooting.** From the repository root in another terminal:
 
 ```sh
-export ADVISOR_USERNAME=advisor
-read -rsp 'Dealership password: ' ADVISOR_PASSWORD; echo
-export ADVISOR_PASSWORD
-docker compose up --build -d --wait
+docker compose ps
+docker compose logs --tail=40 agent mock-tools
+curl -i http://localhost:8000/health
 ```
 
-Choose a long, randomly generated password in your password manager. Enter the same credentials at the browser sign-in prompt for the Service Desk. The product page and health check are public. With the three `LLM_*` variables unset, the authenticated cockpit works offline. On first startup the cockpit imports the 60 previously processed development conversations. New submissions in this mode take the human-review path. The Compose named volume `advisor-data` keeps advisor work across restarts.
-
-| Local URL | Purpose |
-|---|---|
-| [Product page](http://localhost:8000/) | Features, workflow and screenshots of the actual cockpit |
-| [Service Desk](http://localhost:8000/app) | Request queue, conversation details, bookings and sales evidence |
-| [Interactive API](http://localhost:8000/docs) | FastAPI route documentation |
-| [Agent health](http://localhost:8000/health) | Agent health endpoint |
+Both services should become healthy and the health endpoint should return HTTP 200. For a fresh sign-in test, open the landing page in a private browser window. If the login is rejected, check that the two advisor settings are present in `.env` and that shell variables with the same names are not overriding them. After editing `.env`, run `docker compose up -d` to apply it. Stop with Ctrl+C in the foreground terminal or run `docker compose stop`. Both preserve the saved queue and mock state.
 
 ### Enable live extraction
 
@@ -65,10 +79,10 @@ The stack uses Python 3.12, FastAPI/Uvicorn, HTTPX, JSON Schema and SQLite. Both
 
 ## Manual demo conversations
 
-Generate a fresh payload from a recorded thread for each new demo. The generator assigns a unique thread ID and sets the latest message and `now` to the same current instant. Earlier messages retain their spacing. It defaults to the local `TZ` setting or Asia/Kolkata and accepts `--timezone`.
+The curl examples use the generated username `advisor` and prompt for the password. Substitute your configured username if you changed it. Generate a fresh payload from a recorded thread for each new demo. The generator assigns a unique thread ID and sets the latest message and `now` to the same current instant. Earlier messages retain their spacing. It defaults to the local `TZ` setting or Asia/Kolkata and accepts `--timezone`.
 
 ```sh
-python3 demo/manual_thread.py dev/labelled/threads/D001.json | curl -sS --user "$ADVISOR_USERNAME" http://localhost:8000/process -H 'Content-Type: application/json' --data-binary @-
+python3 demo/manual_thread.py dev/labelled/threads/D001.json | curl -sS --user advisor http://localhost:8000/process -H 'Content-Type: application/json' --data-binary @-
 ```
 
 You can substitute a local recording for the supplied development thread. Submitting a recording directly replays its supplied clock and original ID.
@@ -91,7 +105,7 @@ A processing request includes `thread_id`, `dealership`, `now` and `messages`. M
 To submit a real development example to a local instance:
 
 ```sh
-curl -sS --user "$ADVISOR_USERNAME" http://localhost:8000/process \
+curl -sS --user advisor http://localhost:8000/process \
   -H 'Content-Type: application/json' \
   --data-binary @dev/labelled/threads/D001.json
 ```

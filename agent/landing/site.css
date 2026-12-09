@@ -246,6 +246,12 @@ h1 em {
   gap: 12px;
   margin-top: 28px;
 }
+.signin-note {
+  margin: 12px 0 0;
+  color: #d2dfd7;
+  font-size: 14px;
+  line-height: 1.5;
+}
 .hero-visual {
   position: relative;
   min-width: 0;

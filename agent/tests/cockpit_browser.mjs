@@ -102,6 +102,8 @@ async function main() {
   });
   const calls = new Map();
   let id = 0;
+  let openingDesk = false;
+  const challenges = [];
   ws.onmessage = ({ data }) => {
     const m = JSON.parse(data);
     if (m.id) {
@@ -109,6 +111,15 @@ async function main() {
       calls.delete(m.id);
       if (m.error) reject(Error(m.error.message));
       else resolve(m.result);
+    } else if (m.method === "Fetch.requestPaused") {
+      void cdp("Fetch.continueRequest", { requestId: m.params.requestId });
+    } else if (m.method === "Fetch.authRequired") {
+      const { requestId, request, authChallenge } = m.params;
+      challenges.push(request.url);
+      const isDesk = openingDesk && challenges.length === 1 && request.url === base + "/app" && authChallenge.origin === base;
+      void cdp("Fetch.continueWithAuth", { requestId, authChallengeResponse: isDesk
+        ? { response: "ProvideCredentials", username: env.ADVISOR_USERNAME, password: env.ADVISOR_PASSWORD }
+        : { response: "CancelAuth" } });
     } else if (
       m.method === "Runtime.exceptionThrown" ||
       (m.method === "Runtime.consoleAPICalled" && m.params.type === "error")
@@ -171,15 +182,7 @@ async function main() {
     const counters = await js(
       "Object.fromEntries([...document.querySelectorAll('nav [data-count]')].map(n=>[n.dataset.count,Number(n.textContent)]))",
     );
-    const capture = process.argv.includes("--capture-previews");
-  if (capture) {
-    env.ADVISOR_IMPORT_HISTORY = "0";
-    execFileSync(".venv/bin/python", ["-B", "-m", "demo.preview_data", env.ADVISOR_DB_PATH]);
-  }
-  env.ADVISOR_USERNAME = "browser-check";
-  env.ADVISOR_PASSWORD = randomBytes(32).toString("hex");
-  const authorization = "Basic " + Buffer.from(env.ADVISOR_USERNAME + ":" + env.ADVISOR_PASSWORD).toString("base64");
-  for (const key of ["active", "completed", "attention", "total", "awaiting", "opportunities"])
+    for (const key of ["active", "completed", "attention", "total", "awaiting", "opportunities"])
       assert.equal(counters[key], summary[key]);
     assert.equal(
       await js("Number(document.querySelector('#list-count').textContent)"),
@@ -202,7 +205,7 @@ async function main() {
     await metrics();
   }
   for (const domain of ["Page", "Runtime", "Network", "Log"]) await cdp(domain + ".enable");
-  await cdp("Network.setExtraHTTPHeaders", { headers: { Authorization: authorization } });
+  await cdp("Fetch.enable", { handleAuthRequests: true, patterns: [{ urlPattern: base + "/*" }] });
   await cdp("Page.navigate", { url: base + "/" });
   await until("document.querySelector('a[href=\"/app\"]') && document.readyState==='complete'");
   for (const width of [320, 390, 768, 1440]) {
@@ -214,8 +217,12 @@ async function main() {
     await until("document.querySelector('.gallery-frame.queue img').naturalWidth > 0");
     assert.ok(await js("Array.from(document.links).filter(a=>a.hash).every(a=>document.getElementById(a.hash.slice(1)))"));
   }
-  await click('a[href="/app"]');
+  assert.deepEqual(challenges, [], "The public page and its assets must load anonymously");
+  openingDesk = true;
+  await click('.hero-actions a[href="/app"]');
   await until("document.querySelector('.row.current') && !document.querySelector('#detail').inert");
+  assert.deepEqual(challenges, [base + "/app"]);
+  console.log("Anonymous landing page at four widths; Open Desk prompted once and authenticated the cockpit.");
   if (capture) {
     const save = async (name) => {
       await js("document.fonts.ready.then(()=>true)");
